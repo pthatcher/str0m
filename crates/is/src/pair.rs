@@ -423,6 +423,14 @@ impl CandidatePair {
             .find_map(|b| b.respone_recv.map(|r| r - b.request_sent))
     }
 
+    /// The time of the most recent binding response recorded for this pair.
+    pub fn last_response_time(&self) -> Option<Instant> {
+        self.binding_attempts
+            .iter()
+            .rev()
+            .find_map(|b| b.respone_recv)
+    }
+
     /// Total number of STUN binding responses received on this pair over
     /// the pair's lifetime.
     pub fn responses_received(&self) -> u64 {
