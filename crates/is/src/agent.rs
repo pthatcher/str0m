@@ -1365,8 +1365,8 @@ impl IceAgent {
             last_now + Duration::from_secs(3)
         };
 
-        let next = if self.ice_lite && !self.controlling {
-            self.ice_lite_nomination_timeout(last_now)
+        let next = if !self.controlling {
+            self.nomination_expiry_timeout(last_now)
                 .map_or(next, |expiry| next.min(expiry))
         } else {
             next
@@ -1374,9 +1374,10 @@ impl IceAgent {
         Some(next)
     }
 
-    fn ice_lite_nomination_timeout(&self, now: Instant) -> Option<Instant> {
-        let last = self.nominated_pair()?.remote_nomination_time()?;
-        let expiry = last + RECENT_NOMINATION;
+    fn nomination_expiry_timeout(&self, now: Instant) -> Option<Instant> {
+        let current = self.nominated_pair()?;
+        let last = current.remote_nomination_time()?;
+        let expiry = self.current_until(current)?;
         if expiry <= now {
             return None;
         }
@@ -1657,11 +1658,11 @@ impl IceAgent {
 
         pair.increase_remote_binding_requests(req.now);
 
-        if self.ice_lite && !self.controlling {
-            if req.use_candidate {
-                pair.record_remote_nomination(req.now);
-            }
+        if !self.controlling && req.use_candidate {
+            pair.record_remote_nomination(req.now);
+        }
 
+        if self.ice_lite && !self.controlling {
             // ice-lite sends no checks of its own, so this pair can never be
             // promoted by a binding response and stays `Waiting` for its
             // whole life. `has_viable_remote_candidate` therefore never
@@ -1979,31 +1980,20 @@ impl IceAgent {
     }
 
     fn evaluate_nomination(&mut self, now: Instant) {
-        if self.ice_lite && !self.controlling {
-            self.evaluate_ice_lite_nomination(now);
+        if !self.controlling {
+            self.evaluate_controlled_nomination(now);
             return;
         }
 
         let nominated_pair_priority = self.nominated_pair_priority();
 
-        let best_prio = if self.controlling {
-            // For controlling agents, we pick the best candidate pair using
-            // this strategy.
-            self.candidate_pairs
-                .iter_mut()
-                .filter(|p| p.state() == CheckState::Succeeded)
-                .max_by_key(|p| p.prio())
-        } else {
-            // For controlled agents, we pick the best pair from what the controlling
-            // agent has indicated with USE-CANDIDATE stun attribute. RFC 8445 §7.3.1.5
-            // lets us act on a nomination only once the pair is valid, i.e. our own
-            // check on it succeeded, so a pair the peer nominated but we cannot reach
-            // never becomes the send path.
-            self.candidate_pairs
-                .iter_mut()
-                .filter(|p| p.is_nominated() && p.state() == CheckState::Succeeded)
-                .max_by_key(|p| p.prio())
-        };
+        // For controlling agents, we pick the best candidate pair using
+        // this strategy.
+        let best_prio = self
+            .candidate_pairs
+            .iter_mut()
+            .filter(|p| p.state() == CheckState::Succeeded)
+            .max_by_key(|p| p.prio());
 
         if let Some(best_prio) = best_prio {
             if let Some(nominated) = nominated_pair_priority {
@@ -2016,7 +2006,7 @@ impl IceAgent {
             }
             trace!("Nominating best candidate");
 
-            if !best_prio.is_nominated() && (self.controlling || self.ice_lite) {
+            if !best_prio.is_nominated() {
                 // ice lite progresses pair to success straight away.
                 best_prio.nominate(self.ice_lite);
             }
@@ -2030,20 +2020,34 @@ impl IceAgent {
         }
     }
 
-    fn evaluate_ice_lite_nomination(&mut self, now: Instant) {
-        // libWebRTC sends USE-CANDIDATE on its selected path, including after
-        // switching paths without the ICE restart required by RFC 8445 §8.1.1.
-        // Prefer recent nominations so a new path can take over even while the
-        // peer still probes the old one. Preserve priority among recent pairs
-        // and break ties by recency so a NAT port change can take effect.
+    fn evaluate_controlled_nomination(&mut self, now: Instant) {
+        // We pick from the pairs the controlling agent has indicated with
+        // USE-CANDIDATE. RFC 8445 §7.3.1.5 lets us act on a nomination only
+        // once the pair is valid, i.e. our own check on it succeeded, so a
+        // pair the peer nominated but we cannot reach never becomes the send
+        // path.
+        //
+        // libWebRTC sends USE-CANDIDATE on its selected path, and str0m on
+        // every pair it has nominated, including after switching paths
+        // without the ICE restart required by RFC 8445 §8.1.1. The new path
+        // can have a lower priority than the old one, for instance after a
+        // network change, since later candidates get lower local preferences.
+        // Prefer current pairs, see `current_until`, so a new path can take
+        // over even while the peer still probes the old one. Preserve priority
+        // among current pairs. An ice-lite agent breaks ties by recency, so a
+        // NAT port change can take effect. A full agent keeps its pair on a
+        // tie: a peer that nominates every pair it checks (libWebRTC's
+        // semi-aggressive mode, before it selects) would otherwise move it
+        // between equal-priority pairs, and a dead pair stops being current
+        // once our own checks on it go unanswered.
+        let held = |pair: &CandidatePair| !self.ice_lite && self.nominated_send == Some(pair.id());
         let rank = |pair: &CandidatePair| {
             let last = pair.remote_nomination_time();
-            match last {
-                Some(t) if now.saturating_duration_since(t) < RECENT_NOMINATION => {
-                    (true, None, pair.prio(), last)
-                }
+            if self.current_until(pair).is_some_and(|until| now < until) {
+                (true, None, pair.prio(), held(pair), last)
+            } else {
                 // Once all nominations are stale, keep favoring the last one.
-                _ => (false, last, pair.prio(), None),
+                (false, last, pair.prio(), false, None)
             }
         };
 
@@ -2065,6 +2069,19 @@ impl IceAgent {
         let local = best.local_candidate(&self.local_candidates);
         let remote = best.remote_candidate(&self.remote_candidates);
         self.set_nominated_send(best.id(), local.proto(), local.base(), remote.addr());
+    }
+
+    /// Until when a nominated pair counts as the controlling agent's current
+    /// choice: `RECENT_NOMINATION` after its last USE-CANDIDATE or, for a full
+    /// agent, after the last response to our own check on it. A full agent
+    /// keeps a pair that still answers when a few nominations are lost, and
+    /// gives up a dead one only when both go quiet.
+    fn current_until(&self, pair: &CandidatePair) -> Option<Instant> {
+        let mut last = pair.remote_nomination_time();
+        if !self.ice_lite {
+            last = last.max(pair.last_response_time());
+        }
+        last.map(|t| t + RECENT_NOMINATION)
     }
 
     fn set_nominated_send(
@@ -3254,6 +3271,208 @@ mod test {
             agent.handle_timeout(now);
         }
         assert_eq!(nominated_sends(&mut agent), vec![ipv4_4()]);
+    }
+
+    /// A full controlled agent whose peer nominates a high-priority pair and,
+    /// from 12s, a lower-priority one. The peer's nominations on the old pair
+    /// reach us until `old_nominated`, and our checks on it are answered until
+    /// `old_answered`. Returns when media moved, and where.
+    fn controlled_renomination(
+        old_nominated: Duration,
+        old_answered: Duration,
+    ) -> Vec<(Duration, SocketAddr)> {
+        let mut agent = new_test_agent();
+        agent.set_controlling(false);
+        agent
+            .add_local_candidate(Candidate::host(ipv4_1(), "udp").unwrap())
+            .unwrap();
+
+        let remote_creds = IceCreds::new();
+        agent.set_remote_credentials(remote_creds.clone());
+
+        let mut old =
+            Candidate::from_sdp_string("candidate:1 1 udp 2130706431 3.4.5.6 5000 typ host")
+                .unwrap();
+        old.set_ufrag(&remote_creds.ufrag);
+        let mut new =
+            Candidate::from_sdp_string("candidate:2 1 udp 2130706175 4.5.6.7 5000 typ host")
+                .unwrap();
+        new.set_ufrag(&remote_creds.ufrag);
+        let (old_prio, new_prio) = (old.prio(), new.prio());
+        assert!(old_prio > new_prio);
+        agent.add_remote_candidate(old);
+        agent.add_remote_candidate(new);
+
+        let new_from = Duration::from_secs(12);
+        // str0m's own interval between checks on a nominated pair.
+        let check_interval = Duration::from_secs(3);
+
+        let nominate = |agent: &mut IceAgent, now: Instant, source: SocketAddr, prio: u32| {
+            let username = format!("{}:{}", agent.local_credentials.ufrag, remote_creds.ufrag);
+            let req = StunMessage::binding_request(&username, TransId::new(), true, 0, prio, true);
+            let req = serialize_stun_msg(req, &agent.local_credentials.pass);
+            assert!(agent.handle_packet(
+                now,
+                StunPacket {
+                    message: StunMessage::parse(&req).unwrap(),
+                    source,
+                    destination: ipv4_1(),
+                    proto: Protocol::Udp,
+                },
+            ));
+        };
+
+        let answer = |agent: &mut IceAgent, now: Instant, old_up: bool| {
+            let mut replies = vec![];
+            while let Some(t) = agent.poll_transmit() {
+                let msg = StunMessage::parse(&t.contents).unwrap();
+                let up = t.destination == ipv4_4() || (old_up && t.destination == ipv4_3());
+                if up && msg.is_binding_request() {
+                    let reply =
+                        make_authenticated_stun_reply(msg.trans_id(), ipv4_1(), &remote_creds.pass);
+                    replies.push((t.destination, reply));
+                }
+            }
+            for (source, reply) in replies {
+                agent.handle_packet(
+                    now,
+                    StunPacket {
+                        message: StunMessage::parse(&reply).unwrap(),
+                        source,
+                        destination: ipv4_1(),
+                        proto: Protocol::Udp,
+                    },
+                );
+            }
+        };
+
+        let start = Instant::now();
+        let mut since_start = Duration::ZERO;
+        let mut next_check = Duration::ZERO;
+        let mut sends = vec![];
+        agent.handle_timeout(start);
+        while since_start < Duration::from_secs(20) {
+            let now = start + since_start;
+            if since_start >= next_check {
+                if since_start < old_nominated {
+                    nominate(&mut agent, now, ipv4_3(), old_prio);
+                }
+                if since_start >= new_from {
+                    nominate(&mut agent, now, ipv4_4(), new_prio);
+                }
+                next_check += check_interval;
+            }
+            answer(&mut agent, now, since_start < old_answered);
+            agent.handle_timeout(now);
+            while let Some(e) = agent.poll_event() {
+                if let IceAgentEvent::NominatedSend { destination, .. } = e {
+                    sends.push((since_start, destination));
+                }
+            }
+            since_start += Duration::from_millis(50);
+        }
+        sends
+    }
+
+    #[test]
+    fn controlled_follows_renomination_to_a_lower_priority_pair() {
+        // The controlling peer changes networks without an ICE restart: its
+        // old path, the higher-priority pair, dies at 10s. Media must move
+        // once the old pair is quiet both ways, not wait for it to fail.
+        let old_dies = Duration::from_secs(10);
+        let sends = controlled_renomination(old_dies, old_dies);
+        let destinations: Vec<_> = sends.iter().map(|(_, d)| *d).collect();
+        assert_eq!(destinations, [ipv4_3(), ipv4_4()], "{sends:?}");
+        let moved_at = sends[1].0;
+        assert!(
+            moved_at > Duration::from_secs(12) && moved_at <= old_dies + RECENT_NOMINATION,
+            "{sends:?}"
+        );
+    }
+
+    #[test]
+    fn controlled_stays_put_between_equal_priority_nominations() {
+        // A peer that nominates every pair it checks, as libWebRTC does
+        // before it selects one, here on two pairs of equal priority, both
+        // working. Media must stay on the first pair.
+        let mut agent = new_test_agent();
+        agent.set_controlling(false);
+        agent
+            .add_local_candidate(Candidate::host(ipv4_1(), "udp").unwrap())
+            .unwrap();
+        let remote_creds = IceCreds::new();
+        agent.set_remote_credentials(remote_creds.clone());
+        for (foundation, addr) in [(1, "3.4.5.6"), (2, "4.5.6.7")] {
+            let line = format!("candidate:{foundation} 1 udp 2130706431 {addr} 5000 typ host");
+            let mut candidate = Candidate::from_sdp_string(&line).unwrap();
+            candidate.set_ufrag(&remote_creds.ufrag);
+            agent.add_remote_candidate(candidate);
+        }
+        let nominate = |agent: &mut IceAgent, now: Instant, source: SocketAddr| {
+            let username = format!("{}:{}", agent.local_credentials.ufrag, remote_creds.ufrag);
+            let req =
+                StunMessage::binding_request(&username, TransId::new(), true, 0, 2130706431, true);
+            let req = serialize_stun_msg(req, &agent.local_credentials.pass);
+            assert!(agent.handle_packet(
+                now,
+                StunPacket {
+                    message: StunMessage::parse(&req).unwrap(),
+                    source,
+                    destination: ipv4_1(),
+                    proto: Protocol::Udp,
+                },
+            ));
+        };
+        let answer = |agent: &mut IceAgent, now: Instant| {
+            let mut replies = vec![];
+            while let Some(t) = agent.poll_transmit() {
+                let msg = StunMessage::parse(&t.contents).unwrap();
+                if msg.is_binding_request() {
+                    let reply =
+                        make_authenticated_stun_reply(msg.trans_id(), ipv4_1(), &remote_creds.pass);
+                    replies.push((t.destination, reply));
+                }
+            }
+            for (source, reply) in replies {
+                agent.handle_packet(
+                    now,
+                    StunPacket {
+                        message: StunMessage::parse(&reply).unwrap(),
+                        source,
+                        destination: ipv4_1(),
+                        proto: Protocol::Udp,
+                    },
+                );
+            }
+        };
+        let start = Instant::now();
+        agent.handle_timeout(start);
+        let mut sends = vec![];
+        for step in 0..100u32 {
+            let now = start + Duration::from_millis(50) * step;
+            if step % 2 == 0 {
+                let source = if step % 4 == 0 { ipv4_3() } else { ipv4_4() };
+                nominate(&mut agent, now, source);
+            }
+            answer(&mut agent, now);
+            agent.handle_timeout(now);
+            while let Some(e) = agent.poll_event() {
+                if let IceAgentEvent::NominatedSend { destination, .. } = e {
+                    sends.push(destination);
+                }
+            }
+        }
+        assert_eq!(sends.len(), 1, "{sends:?}");
+    }
+
+    #[test]
+    fn controlled_keeps_a_pair_that_answers_when_its_nominations_are_lost() {
+        // The peer's checks on the higher-priority pair stop reaching us, as
+        // under heavy loss, but ours on it are still answered. A full agent
+        // has seen the pair work, so a lower-priority nomination must not win.
+        let sends = controlled_renomination(Duration::from_secs(4), Duration::MAX);
+        let destinations: Vec<_> = sends.iter().map(|(_, d)| *d).collect();
+        assert_eq!(destinations, [ipv4_3()], "{sends:?}");
     }
 
     #[test]
