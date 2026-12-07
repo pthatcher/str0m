@@ -1,5 +1,6 @@
 # Unreleased
 
+  * Keep answering old-generation ICE checks until a restart nominates a pair
   * Drain bundled OpenSSL DTLS records and bound unread input #1221
   * Skip frame-mode media scans during timeout and poll in `rtp_mode` #1232
   * Drop oversized OpenSSL DTLS datagrams so queued output can proceed #1228
