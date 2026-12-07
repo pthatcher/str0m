@@ -56,6 +56,10 @@ pub struct IceAgent {
     /// Credentials for the remote side. Set when we learn about it.
     remote_credentials: Option<IceCreds>,
 
+    /// The credentials of the generation an ICE restart replaced, while it still carries the
+    /// data: its binding requests keep their answers until the new generation nominates a pair.
+    previous_generation: Option<Generation>,
+
     /// If this side is controlling or controlled.
     controlling: bool,
 
@@ -140,6 +144,13 @@ where
     fn calculate(&self, c: &Candidate, same_kind: usize) -> u32 {
         (self)(c, same_kind)
     }
+}
+
+/// One generation's credentials, both sides.
+#[derive(Debug, Clone)]
+struct Generation {
+    local: IceCreds,
+    remote: IceCreds,
 }
 
 #[derive(Debug)]
@@ -344,6 +355,7 @@ impl IceAgent {
             has_exceeded_max_candidate_pairs: false,
             local_credentials,
             remote_credentials: None,
+            previous_generation: None,
             controlling: false,
             control_tie_breaker: NonCryptographicRng::u64(),
             state: IceConnectionState::New,
@@ -1003,6 +1015,12 @@ impl IceAgent {
     /// current session running off a 4G, and we connect to a WiFi. The session
     /// should continue sending data over the 4G until we redone the ICE gathering
     /// process.
+    ///
+    /// The agent keeps answering the binding requests of the generation it replaces,
+    /// if that generation had nominated a pair, until the new generation nominates
+    /// one. The peer keeps checking the pair it sends on with the old credentials until
+    /// signaling brings the new ones, and a peer that enforces consent (RFC 7675)
+    /// would otherwise stop sending.
     #[allow(unused)]
     pub fn ice_restart(&mut self, local_credentials: IceCreds, keep_local_candidates: bool) {
         // An ICE agent MAY restart ICE for existing data streams.  An ICE
@@ -1011,6 +1029,19 @@ impl IceAgent {
         // ICE restart and a brand new data session is that during the restart,
         // data can continue to be sent using existing data sessions, and a new
         // data session always requires the roles to be determined.
+        //
+        // The peer learns the new credentials only through signaling. Until then it
+        // checks the pair it sends on with the old ones, so keep answering those, or a
+        // peer that enforces consent (RFC 7675) stops sending. A generation that never
+        // nominated a pair carries no data, so a restart from it keeps the one before.
+        if self.nominated_pair().is_some() {
+            if let Some(remote) = self.remote_credentials.clone() {
+                self.previous_generation = Some(Generation {
+                    local: self.local_credentials.clone(),
+                    remote,
+                });
+            }
+        }
 
         self.remote_credentials = None;
         self.remote_candidates.clear();
@@ -1108,6 +1139,10 @@ impl IceAgent {
                 false
             }
             (StunMethod::Binding, StunClass::Request) => {
+                if let Some(previous) = self.previous_generation_of(message) {
+                    return message.verify(previous.local.pass.as_bytes(), sha1_hmac);
+                }
+
                 // The username for the credential is formed by concatenating the
                 // username fragment provided by the peer with the username fragment of
                 // the ICE agent sending the request, separated by a colon (":").
@@ -1199,7 +1234,11 @@ impl IceAgent {
         }
 
         if packet.message.is_binding_request() {
-            self.stun_server_handle_message(now, &packet);
+            if self.previous_generation_of(&packet.message).is_some() {
+                self.answer_previous_generation(&packet);
+            } else {
+                self.stun_server_handle_message(now, &packet);
+            }
         } else if packet.message.is_successful_binding_response() {
             self.stun_client_handle_response(now, packet.message);
         } else if packet.message.is_failed_binding_response() {
@@ -1417,6 +1456,62 @@ impl IceAgent {
             trace!("Poll event: {:?}", x);
         }
         x
+    }
+
+    /// The replaced generation a binding request belongs to, if any. A request for the current
+    /// local ufrag always belongs to the current generation.
+    fn previous_generation_of(&self, message: &StunMessage<'_>) -> Option<&Generation> {
+        let previous = self.previous_generation.as_ref()?;
+        let (local, remote) = message.split_username()?;
+        (local != self.local_credentials.ufrag
+            && local == previous.local.ufrag
+            && remote == previous.remote.ufrag)
+            .then_some(previous)
+    }
+
+    /// Answers a binding request of the replaced generation that arrived on one of our host or
+    /// relayed candidates. It only proves the path still works: it creates no pair and changes
+    /// no nomination or role.
+    fn answer_previous_generation(&mut self, packet: &StunPacket) {
+        let Some(previous) = self.previous_generation.as_ref() else {
+            return;
+        };
+        let Some(local) = self.local_candidates.iter().find(|v| {
+            matches!(v.kind(), CandidateKind::Host | CandidateKind::Relayed)
+                && v.addr() == packet.destination
+                && v.proto() == packet.proto
+        }) else {
+            debug!(
+                "Discarding previous-generation STUN request on unknown interface: {}",
+                Pii(packet.destination)
+            );
+            return;
+        };
+
+        let reply = StunMessage::binding_reply(packet.message.trans_id(), packet.source);
+
+        trace!(
+            "Send previous-generation STUN reply: {} -> {} {:?}",
+            local.base(),
+            packet.source,
+            reply
+        );
+
+        let mut buf = vec![0_u8; self.mtu()];
+        let sha1_hmac =
+            |key: &[u8], payloads: &[&[u8]]| self.sha1_hmac_provider.sha1_hmac(key, payloads);
+        let n = reply
+            .to_bytes(Some(previous.local.pass.as_bytes()), &mut buf, sha1_hmac)
+            .expect("IO error writing STUN reply");
+        buf.truncate(n);
+
+        let trans = Transmit {
+            proto: packet.proto,
+            source: local.base(),
+            destination: packet.source,
+            contents: buf.into(),
+        };
+        self.transmit.push_back(trans);
     }
 
     fn stun_server_handle_message(&mut self, now: Instant, packet: &StunPacket) {
@@ -2075,6 +2170,9 @@ impl IceAgent {
         destination: SocketAddr,
     ) {
         self.nominated_send = Some(id);
+        if self.previous_generation.take().is_some() {
+            debug!("New generation nominated a pair; stop answering the previous one");
+        }
         self.emit_event(IceAgentEvent::NominatedSend {
             proto,
             source,

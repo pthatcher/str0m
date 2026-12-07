@@ -1269,6 +1269,121 @@ pub(crate) mod test {
         }));
     }
 
+    /// The bytes of a binding request to the agent with `to_creds`, from the agent with
+    /// `from_creds`, in the generation those credentials belong to.
+    fn binding_request_bytes(to_creds: &IceCreds, from_creds: &IceCreds) -> Vec<u8> {
+        let username = format!("{}:{}", to_creds.ufrag, from_creds.ufrag);
+        let request = StunMessage::binding_request(
+            &username,
+            crate::stun::TransId::new(),
+            false,
+            0,
+            1,
+            false,
+        );
+        let mut buf = vec![0_u8; 1500];
+        let sha1_hmac =
+            |key: &[u8], payloads: &[&[u8]]| DefaultSha1HmacProvider.sha1_hmac(key, payloads);
+        let n = request
+            .to_bytes(Some(to_creds.pass.as_bytes()), &mut buf, sha1_hmac)
+            .unwrap();
+        buf.truncate(n);
+        buf
+    }
+
+    #[test]
+    fn a_peer_keeps_its_pair_while_an_ice_restart_is_signaled() {
+        let _guard = tracing_subscriber::fmt()
+            .with_test_writer()
+            .with_env_filter("debug")
+            .set_default();
+
+        let mut a1 = TestAgent::new(info_span!("L"));
+        let mut a2 = TestAgent::new(info_span!("R"));
+
+        a2.add_remote_candidate(a1.add_host_candidate("1.1.1.1:1000"));
+        a1.add_remote_candidate(a2.add_host_candidate("2.2.2.2:1000"));
+
+        a1.set_controlling(true);
+        a2.set_controlling(false);
+
+        loop {
+            if a1.state().is_connected() && a2.state().is_connected() {
+                break;
+            }
+            progress(&mut a1, &mut a2);
+        }
+
+        // A1 restarts. Its new credentials are on their way through slow signaling, so A2
+        // doesn't learn them, and keeps checking the pair it sends on with the old ones.
+        let old_a1 = a1.local_credentials().clone();
+        let a2_creds = a2.local_credentials().clone();
+        let new_a1 = IceCreds::new();
+        a1.agent.ice_restart(new_a1.clone(), true);
+        while let Some(event) = a1.agent.poll_event() {
+            a1.events.push((a1.time - a1.start_time, event));
+        }
+
+        let restarted_at = a2.time;
+        let events_before = a2.events.len();
+        while a2.time - restarted_at < Duration::from_secs(40) {
+            if a1.progress_count > 50 && a2.progress_count > 50 {
+                a1.progress_count -= 50;
+                a2.progress_count -= 50;
+            }
+            progress(&mut a1, &mut a2);
+        }
+
+        let disconnected = a2.events[events_before..].iter().any(|(_, e)| {
+            matches!(
+                e,
+                IceAgentEvent::IceConnectionStateChange(IceConnectionState::Disconnected)
+            )
+        });
+        assert!(
+            !disconnected && a2.state().is_connected(),
+            "A2 lost its pair while the restart was signaled: {:?}",
+            &a2.events[events_before..]
+        );
+
+        // The restart completes: A2 learns A1's new credentials and candidate and answers
+        // with its own restart. Once the new generation nominates a pair, A1 stops answering
+        // the old one.
+        let old_request = binding_request_bytes(&old_a1, &a2_creds);
+        assert!(a1.accepts_message(&StunMessage::parse(&old_request).unwrap()));
+
+        a2.agent.ice_restart(IceCreds::new(), true);
+        let new_a2 = a2.local_credentials().clone();
+        a2.set_remote_credentials(new_a1);
+        a1.set_remote_credentials(new_a2);
+        let a1_local: Vec<Candidate> = a1.local_candidates().collect();
+        let a2_local: Vec<Candidate> = a2.local_candidates().collect();
+        for c in a1_local {
+            a2.add_remote_candidate(c);
+        }
+        for c in a2_local {
+            a1.add_remote_candidate(c);
+        }
+
+        let nominations_before = a1.events.len();
+        loop {
+            let renominated = a1.events[nominations_before..]
+                .iter()
+                .any(|(_, e)| matches!(e, IceAgentEvent::NominatedSend { .. }));
+            if renominated && a2.state().is_connected() {
+                break;
+            }
+            if a1.progress_count > 50 && a2.progress_count > 50 {
+                a1.progress_count -= 50;
+                a2.progress_count -= 50;
+            }
+            progress(&mut a1, &mut a2);
+        }
+
+        let old_request = binding_request_bytes(&old_a1, &a2_creds);
+        assert!(!a1.accepts_message(&StunMessage::parse(&old_request).unwrap()));
+    }
+
     #[test]
     fn server_reflexive_candidate_from_different_servers_have_different_ports_on_sym_nat() {
         let mut agent = TestAgent::new(info_span!("A")).with_symmetric_nat("4.4.4.4");
