@@ -346,6 +346,43 @@ pub(crate) mod test {
         );
     }
 
+    #[test]
+    pub fn both_controlled_role_conflict_gives_control_to_higher_tiebreaker() {
+        for (tb1, tb2) in [(200, 100), (100, 200)] {
+            let mut a1 = TestAgent::new(info_span!("L"));
+            let mut a2 = TestAgent::new(info_span!("R"));
+
+            let c1 = a1.add_host_candidate("1.1.1.1:1000");
+            a2.add_remote_candidate(c1);
+
+            let c2 = a2.add_host_candidate("2.2.2.2:1000");
+            a1.add_remote_candidate(c2);
+
+            a1.set_controlling(false);
+            a2.set_controlling(false);
+            a1.set_control_tie_breaker(tb1);
+            a2.set_control_tie_breaker(tb2);
+
+            loop {
+                if a1.state().is_connected() && a2.state().is_connected() {
+                    break;
+                }
+                progress(&mut a1, &mut a2);
+            }
+
+            assert_eq!(
+                a1.controlling(),
+                tb1 > tb2,
+                "tb1={tb1} tb2={tb2}: higher tiebreaker must take controlling role"
+            );
+            assert_eq!(
+                a2.controlling(),
+                tb2 > tb1,
+                "tb1={tb1} tb2={tb2}: lower tiebreaker must remain controlled"
+            );
+        }
+    }
+
     // str0m performs calculations on `now` internally
     // To ensure that these never panic, we run a happy-path of `host-host` that uses a very early `Instant`.
     #[test]

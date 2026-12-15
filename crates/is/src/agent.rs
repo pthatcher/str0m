@@ -1541,8 +1541,9 @@ impl IceAgent {
             }
         };
 
-        // Role conflict detection: if the peer claims the same role as us,
-        // the agent with the higher tiebreaker keeps its role and the loser yields.
+        // Role conflict detection (RFC 8445 §7.3.1.1): the agent with tiebreaker >= peer's
+        // takes the controlling role; the other takes the controlled role. An ice-lite agent
+        // always stays controlled and replies 487 so the full peer takes control.
         if let Some(peer_tb) = req.role_conflict_tiebreaker(self.controlling) {
             debug!(
                 "Role conflict on {} role: ours={}, peer={}",
@@ -1551,12 +1552,13 @@ impl IceAgent {
                 peer_tb,
             );
 
-            if self.control_tie_breaker >= peer_tb {
+            let should_be_controlling = !self.ice_lite && self.control_tie_breaker >= peer_tb;
+            if self.controlling == should_be_controlling {
                 self.send_role_conflict_reply(&req);
                 return;
             }
 
-            self.switch_role(!self.controlling);
+            self.switch_role(should_be_controlling);
         }
 
         if req.use_candidate && self.controlling {
@@ -2960,6 +2962,115 @@ mod test {
             !agent.controlling(),
             "stale 487 must not flip role back to controlling"
         );
+    }
+
+    #[test]
+    pub fn controlled_role_conflict_follows_rfc8445_tiebreaker() {
+        // RFC 8445 §7.3.1.1: the agent with tiebreaker >= peer's takes the
+        // controlling role (sending 487 if already controlling, or switching
+        // to controlling if currently controlled); the agent with tiebreaker <
+        // peer's takes the controlled role (sending 487 if already controlled,
+        // or switching to controlled if currently controlling).
+        let cases = [
+            // (start_controlling, ours, peer, expect_controlling, expect_487)
+            (false, 200, 100, true, false),
+            (false, 100, 100, true, false),
+            (false, 100, 200, false, true),
+            (true, 200, 100, true, true),
+            (true, 100, 100, true, true),
+            (true, 100, 200, false, false),
+        ];
+
+        for (start_controlling, ours, peer, expect_controlling, expect_487) in cases {
+            let mut agent = new_test_agent();
+            agent.set_controlling(start_controlling);
+            agent.set_control_tie_breaker(ours);
+            let remote_creds = IceCreds::new();
+            agent.set_remote_credentials(remote_creds.clone());
+            agent
+                .add_local_candidate(Candidate::host(ipv4_1(), "udp").unwrap())
+                .unwrap();
+
+            let username = format!("{}:{}", agent.local_credentials.ufrag, remote_creds.ufrag);
+            let req = StunMessage::binding_request(
+                &username,
+                TransId::new(),
+                start_controlling,
+                peer,
+                100,
+                false,
+            );
+            let bytes = serialize_stun_msg(req, &agent.local_credentials.pass);
+
+            agent.handle_packet(
+                Instant::now(),
+                StunPacket {
+                    proto: Protocol::Udp,
+                    source: ipv4_3(),
+                    destination: ipv4_1(),
+                    message: StunMessage::parse(&bytes).unwrap(),
+                },
+            );
+
+            assert_eq!(
+                agent.controlling(),
+                expect_controlling,
+                "start_controlling={start_controlling} ours={ours} peer={peer}"
+            );
+
+            let tx = agent.poll_transmit().expect("STUN reply");
+            let reply = StunMessage::parse(&tx.contents).unwrap();
+            if expect_487 {
+                assert_eq!(
+                    reply.error_code().map(|(c, _)| c),
+                    Some(487),
+                    "start_controlling={start_controlling} ours={ours} peer={peer}"
+                );
+            } else {
+                assert!(
+                    reply.is_successful_binding_response(),
+                    "start_controlling={start_controlling} ours={ours} peer={peer}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    pub fn ice_lite_controlled_role_conflict_stays_controlled_and_replies_487() {
+        for (ours, peer) in [(200, 100), (100, 200)] {
+            let mut agent = new_test_agent();
+            agent.set_ice_lite(true);
+            agent.set_controlling(false);
+            agent.set_control_tie_breaker(ours);
+            let remote_creds = IceCreds::new();
+            agent.set_remote_credentials(remote_creds.clone());
+            agent
+                .add_local_candidate(Candidate::host(ipv4_1(), "udp").unwrap())
+                .unwrap();
+
+            let username = format!("{}:{}", agent.local_credentials.ufrag, remote_creds.ufrag);
+            let req =
+                StunMessage::binding_request(&username, TransId::new(), false, peer, 100, false);
+            let bytes = serialize_stun_msg(req, &agent.local_credentials.pass);
+
+            agent.handle_packet(
+                Instant::now(),
+                StunPacket {
+                    proto: Protocol::Udp,
+                    source: ipv4_3(),
+                    destination: ipv4_1(),
+                    message: StunMessage::parse(&bytes).unwrap(),
+                },
+            );
+
+            assert!(
+                !agent.controlling(),
+                "ours={ours} peer={peer}: ice-lite must remain controlled"
+            );
+            let tx = agent.poll_transmit().expect("487 reply");
+            let reply = StunMessage::parse(&tx.contents).unwrap();
+            assert_eq!(reply.error_code().map(|(c, _)| c), Some(487));
+        }
     }
 
     #[test]
