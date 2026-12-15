@@ -23,6 +23,7 @@ use crate::util::Soonest;
 
 mod alr_detector;
 pub(crate) mod api;
+mod cwnd;
 mod delay;
 mod link_capacity_estimator;
 mod loss_controller;
@@ -33,6 +34,7 @@ mod smoother;
 mod time;
 
 use alr_detector::AlrDetector;
+use cwnd::CongestionWindowPushbackController;
 use delay::DelayController;
 use link_capacity_estimator::LinkCapacityEstimator;
 use loss_controller::{LossController, LossControllerState};
@@ -130,7 +132,12 @@ impl Bwe {
         now: Instant,
     ) {
         match &mut self.bwe {
-            BweImpl::GoogCc(bwe) => bwe.update(records, now),
+            BweImpl::GoogCc(bwe) => {
+                bwe.update(records, now);
+                if let Some(estimate) = bwe.last_estimate() {
+                    self.smoother.record(now, estimate);
+                }
+            }
             BweImpl::Custom(ctrl) => {
                 let packets: Vec<BwePacketFeedback> = records
                     .filter_map(|r| {
@@ -198,7 +205,10 @@ impl Bwe {
 
     pub fn on_twcc_packet_sent(&mut self, seq: TwccSeq, payload_size: DataSize, now: Instant) {
         match &mut self.bwe {
-            BweImpl::GoogCc(bwe) => bwe.rtt_backoff.on_packet_sent(now),
+            BweImpl::GoogCc(bwe) => {
+                bwe.rtt_backoff.on_packet_sent(now);
+                bwe.cwnd_pushback.on_packet_sent(seq, payload_size, now);
+            }
             BweImpl::Custom(ctrl) => {
                 ctrl.on_twcc_packet_sent(*seq, payload_size.as_bytes_usize(), now);
             }
@@ -226,7 +236,7 @@ impl Bwe {
 
     pub fn pacing_config(&self, now: Instant) -> BwePacingConfig {
         match &self.bwe {
-            BweImpl::GoogCc(_) => BwePacingConfig::default(),
+            BweImpl::GoogCc(bwe) => bwe.pacing_config(now),
             BweImpl::Custom(ctrl) => ctrl.pacing_config(now),
         }
     }
@@ -242,6 +252,7 @@ impl Bwe {
 
 struct SendSideBandwidthEstimator {
     rtt_backoff: RttBasedBackoff,
+    cwnd_pushback: CongestionWindowPushbackController,
     delay_controller: DelayController,
     loss_controller: LossController,
     acked_bitrate_estimator: RobustThroughputEstimator,
@@ -334,6 +345,7 @@ impl SendSideBandwidthEstimator {
 
         Self {
             rtt_backoff: RttBasedBackoff::default(),
+            cwnd_pushback: CongestionWindowPushbackController::new(),
             delay_controller: DelayController::new(initial_bitrate),
             loss_controller,
             acked_bitrate_estimator: RobustThroughputEstimator::default(),
@@ -400,6 +412,20 @@ impl SendSideBandwidthEstimator {
         acked_packets.sort_by(AckedPacket::order_by_receive_time);
 
         self.rtt_backoff.on_feedback(&acked_packets, now);
+        let max_acked_seq = acked_packets.iter().map(|p| p.seq_no).max();
+        let min_rtt_sample = acked_packets.last().and_then(|last| {
+            acked_packets
+                .iter()
+                .map(|p| {
+                    let wait = last
+                        .remote_recv_time
+                        .saturating_duration_since(p.remote_recv_time);
+                    p.rtt().saturating_sub(wait)
+                })
+                .min()
+        });
+        self.cwnd_pushback
+            .on_feedback(max_acked_seq, min_rtt_sample, now);
         self.acked_bitrate_estimator.update(&acked_packets);
         let acked_bitrate = self.acked_bitrate_estimator.current_estimate();
 
@@ -433,19 +459,21 @@ impl SendSideBandwidthEstimator {
         };
         log_loss!(loss);
 
-        // During startup with no loss, use delay-based estimate directly
+        if let Some(acked_bitrate) = acked_bitrate {
+            self.loss_controller.set_acknowledged_bitrate(acked_bitrate);
+        }
+
+        // During startup with no loss, use delay-based estimate directly,
+        // still propagating the estimate to probe/ALR subcontrollers.
         if in_startup_phase(self.started_at, now) && loss <= 0.001 {
             self.loss_controller.set_bandwidth_estimate(delay_estimate);
+            self.propagate_estimate();
             return;
         }
 
         // When probe succeeds, set bandwidth directly
         if is_probe_result {
             self.loss_controller.set_bandwidth_estimate(delay_estimate);
-        }
-
-        if let Some(acked_bitrate) = acked_bitrate {
-            self.loss_controller.set_acknowledged_bitrate(acked_bitrate);
         }
 
         // This corresponds to UpdateLossBasedEstimator + UpdateEstimate
@@ -473,6 +501,7 @@ impl SendSideBandwidthEstimator {
         now: Instant,
     ) -> Option<ProbeClusterConfig> {
         let current_target = self.last_estimate();
+        self.cwnd_pushback.handle_timeout(now);
         self.delay_controller
             .handle_timeout(self.acked_bitrate_estimator.current_estimate(), now);
 
@@ -552,8 +581,13 @@ impl SendSideBandwidthEstimator {
         }
     }
 
-    /// Get the latest estimate.
+    /// Get the latest estimate (with congestion-window pushback applied if active).
     pub fn last_estimate(&self) -> Option<Bitrate> {
+        let base = self.base_estimate()?;
+        Some(self.cwnd_pushback.pushback_target_rate(base))
+    }
+
+    fn base_estimate(&self) -> Option<Bitrate> {
         if let Some(target) = self.rtt_backoff.target {
             return Some(target);
         }
@@ -577,6 +611,17 @@ impl SendSideBandwidthEstimator {
                     (None, None) => None,
                 }
             }
+        }
+    }
+
+    pub fn pacing_config(&self, now: Instant) -> BwePacingConfig {
+        let max_data_in_flight = self
+            .base_estimate()
+            .and_then(|est| self.cwnd_pushback.max_data_in_flight(est, now));
+        BwePacingConfig {
+            pacing_rate: None,
+            max_data_in_flight,
+            bytes_in_flight: self.cwnd_pushback.bytes_in_flight(),
         }
     }
 
