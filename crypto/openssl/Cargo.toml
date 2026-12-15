@@ -21,6 +21,7 @@ tracing.workspace = true
 str0m-proto = { workspace = true, features = ["dtls", "openssl"] }
 openssl.workspace = true
 openssl-sys.workspace = true
+foreign-types = "0.3"
 libc.workspace = true
 dimpl = { workspace = true, optional = true }
 

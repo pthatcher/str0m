@@ -2069,6 +2069,7 @@ version = "0.7.0"
 dependencies = [
  "arrayvec",
  "dimpl",
+ "foreign-types",
  "libc",
  "openssl",
  "openssl-sys",

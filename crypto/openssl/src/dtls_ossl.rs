@@ -3,11 +3,13 @@
 use std::collections::VecDeque;
 use std::panic::UnwindSafe;
 use std::time::{Duration, Instant};
-use std::{io, mem};
+use std::{io, mem, ptr};
 
+use foreign_types::ForeignTypeRef;
+use openssl::error::ErrorStack;
 use openssl::pkey::PKey;
 use openssl::srtp::SrtpProfileId;
-use openssl::ssl::{HandshakeError, MidHandshakeSslStream, Ssl};
+use openssl::ssl::{HandshakeError, MidHandshakeSslStream, Ssl, SslRef};
 use openssl::ssl::{SslContext, SslContextBuilder, SslMethod};
 use openssl::ssl::{SslOptions, SslStream, SslVerifyMode};
 use openssl::x509::X509;
@@ -90,6 +92,41 @@ impl io::Write for IoBuffer {
 
 const DTLS_KEY_LABEL: &str = "EXTRACTOR-dtls_srtp";
 
+/// OpenSSL `DTLS_CTRL_GET_TIMEOUT` (`DTLSv1_get_timeout` macro).
+const DTLS_CTRL_GET_TIMEOUT: libc::c_int = 73;
+/// OpenSSL `DTLS_CTRL_HANDLE_TIMEOUT` (`DTLSv1_handle_timeout` macro).
+const DTLS_CTRL_HANDLE_TIMEOUT: libc::c_int = 74;
+
+fn dtls_get_timeout(ssl: &SslRef) -> Option<Duration> {
+    let mut tv = libc::timeval {
+        tv_sec: 0,
+        tv_usec: 0,
+    };
+    // SAFETY: `ssl.as_ptr()` is a valid `SSL*` borrowed from `&SslRef`, and
+    // `DTLS_CTRL_GET_TIMEOUT` writes a `struct timeval` into `tv` when returning 1.
+    let ret = unsafe {
+        openssl_sys::SSL_ctrl(ssl.as_ptr(), DTLS_CTRL_GET_TIMEOUT, 0, (&raw mut tv).cast())
+    };
+    if ret == 1 {
+        let secs = u64::try_from(tv.tv_sec).unwrap_or(0);
+        let micros = u64::try_from(tv.tv_usec).unwrap_or(0);
+        Some(Duration::from_secs(secs) + Duration::from_micros(micros))
+    } else {
+        None
+    }
+}
+
+/// Drive OpenSSL's `DTLSv1_handle_timeout(ssl)`.
+///
+/// # Safety
+///
+/// The caller must hold exclusive access to the owning `TlsStream` so no other
+/// Rust reference to the underlying BIO exists while OpenSSL writes retransmitted
+/// records.
+unsafe fn dtls_handle_timeout(ssl: &SslRef) -> libc::c_long {
+    unsafe { openssl_sys::SSL_ctrl(ssl.as_ptr(), DTLS_CTRL_HANDLE_TIMEOUT, 0, ptr::null_mut()) }
+}
+
 fn dtls_crypto_error(operation: DtlsCryptoOperation) -> DtlsImplError {
     DtlsImplError::CryptoError(DtlsCryptoError::OperationFailed(operation))
 }
@@ -155,6 +192,29 @@ where
 
     fn is_failed(&self) -> bool {
         matches!(self.state, State::Failed)
+    }
+
+    fn dtls_timeout(&self) -> Option<Duration> {
+        let State::Handshaking(mid) = &self.state else {
+            return None;
+        };
+        dtls_get_timeout(mid.ssl())
+    }
+
+    fn handle_timeout(&mut self) -> Result<(), io::Error> {
+        let State::Handshaking(mid) = &mut self.state else {
+            return Ok(());
+        };
+        // SAFETY: `self.state` is exclusively borrowed, so no other reference to
+        // the underlying BIO stream exists during the OpenSSL call.
+        let ret = unsafe { dtls_handle_timeout(mid.ssl()) };
+        if ret < 0 {
+            let err = ErrorStack::get();
+            debug!("DTLS timeout failed: {:?}", err);
+            self.state = State::Failed;
+            return Err(handshake_failed());
+        }
+        Ok(())
     }
 
     fn handshaken(&mut self) -> Result<&mut SslStream<S>, io::Error> {
@@ -393,9 +453,11 @@ impl OsslDtlsImpl {
     }
 
     fn poll_timeout(&self, now: Instant) -> Option<Instant> {
-        self.tls
-            .is_handshaking()
-            .then(|| now + Duration::from_millis(500))
+        self.tls.dtls_timeout().map(|remaining| now + remaining)
+    }
+
+    fn handle_timeout(&mut self) -> Result<(), CryptoError> {
+        Ok(self.tls.handle_timeout()?)
     }
 
     fn handle_input(&mut self, data: &[u8]) -> Result<(), CryptoError> {
@@ -472,6 +534,7 @@ pub(super) struct OsslDtlsInstance {
     pending_application_data: VecDeque<Vec<u8>>,
     /// Application data queued before handshake completes
     queued_app_data: VecDeque<Vec<u8>>,
+    last_now: Instant,
     next_timeout: Option<Instant>,
     connected_emitted: bool,
     /// Close handling
@@ -487,7 +550,7 @@ impl std::fmt::Debug for OsslDtlsInstance {
 }
 
 impl OsslDtlsInstance {
-    pub(super) fn new(cert: &DtlsCert, mtu: usize) -> Result<Self, CryptoError> {
+    pub(super) fn new(cert: &DtlsCert, now: Instant, mtu: usize) -> Result<Self, CryptoError> {
         let inner = OsslDtlsImpl::new(cert, mtu)?;
         Ok(Self {
             inner,
@@ -496,6 +559,7 @@ impl OsslDtlsInstance {
             pending_peer_cert: None,
             pending_application_data: VecDeque::new(),
             queued_app_data: VecDeque::new(),
+            last_now: now,
             next_timeout: None,
             connected_emitted: false,
             close_notify_received: false,
@@ -518,10 +582,8 @@ impl OsslDtlsInstance {
             }
         }
 
-        // Update timeout
-        if let Some(timeout) = self.inner.poll_timeout(Instant::now()) {
-            self.next_timeout = Some(timeout);
-        }
+        // Refresh timeout from OpenSSL's active DTLS timer.
+        self.next_timeout = self.inner.poll_timeout(self.last_now);
     }
 
     /// Flush any application data that was queued before the handshake completed.
@@ -581,7 +643,10 @@ impl DtlsInstance for OsslDtlsInstance {
                 Ok(None) => break,
                 // Ignore WouldBlock errors
                 Err(CryptoError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(_) => return Err(dtls_crypto_error(DtlsCryptoOperation::Decrypt)),
+                Err(_) => {
+                    self.next_timeout = self.inner.poll_timeout(self.last_now);
+                    return Err(dtls_crypto_error(DtlsCryptoOperation::Decrypt));
+                }
             }
             read = self.inner.read_application_data();
         }
@@ -612,11 +677,6 @@ impl DtlsInstance for OsslDtlsInstance {
                 return DtlsOutput::Packet(&buf[..packet.len()]);
             }
             debug!("Dropping oversized DTLS packet: {}", packet.len());
-        }
-
-        // Return timeout
-        if let Some(timeout) = self.next_timeout.take() {
-            return DtlsOutput::Timeout(timeout);
         }
 
         // Return connected event
@@ -663,14 +723,21 @@ impl DtlsInstance for OsslDtlsInstance {
             return DtlsOutput::CloseNotify;
         }
 
-        // No output - return far future timeout
-        DtlsOutput::Timeout(Instant::now() + Duration::from_secs(3600))
+        // Return the pending handshake deadline (preserving it across repeated polls),
+        // or a far-future idle timeout when no timer is active.
+        DtlsOutput::Timeout(
+            self.next_timeout
+                .unwrap_or_else(|| self.last_now + Duration::from_secs(3600)),
+        )
     }
 
     fn handle_timeout(&mut self, now: Instant) -> Result<(), DtlsImplError> {
-        if let Some(timeout) = self.inner.poll_timeout(now) {
-            self.next_timeout = Some(timeout);
+        self.last_now = now;
+        if self.inner.handle_timeout().is_err() {
+            self.next_timeout = None;
+            return Err(dtls_crypto_error(DtlsCryptoOperation::Encrypt));
         }
+        self.collect_output();
         Ok(())
     }
 
@@ -744,13 +811,13 @@ impl DtlsProvider for OsslDtlsProvider {
     fn new_dtls(
         &self,
         cert: &DtlsCert,
-        _now: Instant,
+        now: Instant,
         dtls_version: DtlsVersion,
         mtu: Option<usize>,
     ) -> Result<Box<dyn DtlsInstance>, CryptoError> {
         let mtu = mtu.unwrap_or(DATAGRAM_MTU_TARGET);
         match dtls_version {
-            DtlsVersion::Dtls12 => Ok(Box::new(OsslDtlsInstance::new(cert, mtu)?)),
+            DtlsVersion::Dtls12 => Ok(Box::new(OsslDtlsInstance::new(cert, now, mtu)?)),
             _ => Err(CryptoError::Other(
                 "OpenSSL DTLS provider only supports DTLS 1.2 without dimpl. \
                  Enable the openssl-dimpl feature for DTLS 1.3/Auto."
@@ -813,7 +880,8 @@ mod tests {
 
     fn new_instance(active: bool) -> OsslDtlsInstance {
         let cert = crate::cert::generate_certificate_impl().unwrap();
-        let mut instance = OsslDtlsInstance::new(&cert, DATAGRAM_MTU_TARGET).unwrap();
+        let mut instance =
+            OsslDtlsInstance::new(&cert, Instant::now(), DATAGRAM_MTU_TARGET).unwrap();
         instance.set_active(active);
         instance
     }
@@ -827,13 +895,12 @@ mod tests {
         let mut events = Vec::new();
 
         loop {
-            let handshake_timeout_pending = dtls.next_timeout.is_some();
             match dtls.poll_output(&mut buf) {
                 DtlsOutput::Packet(packet) => packets.push(packet.to_vec()),
                 DtlsOutput::Connected => events.push(Event::Connected),
                 DtlsOutput::ApplicationData(data) => events.push(Event::Data(data.to_vec())),
                 DtlsOutput::CloseNotify => events.push(Event::CloseNotify),
-                DtlsOutput::Timeout(_) if !handshake_timeout_pending => break,
+                DtlsOutput::Timeout(_) => break,
                 _ => {}
             }
         }
@@ -924,7 +991,7 @@ mod tests {
     #[test]
     fn oversized_packet_does_not_block_output() {
         let cert = crate::cert::generate_certificate_impl().unwrap();
-        let mut dtls = OsslDtlsInstance::new(&cert, DATAGRAM_MTU_TARGET).unwrap();
+        let mut dtls = OsslDtlsInstance::new(&cert, Instant::now(), DATAGRAM_MTU_TARGET).unwrap();
         dtls.pending_packets.push_back(vec![0; 2001]);
         dtls.pending_packets.push_back(vec![0; 100]);
 
@@ -932,5 +999,144 @@ mod tests {
         let output = dtls.poll_output(&mut buf);
 
         assert!(matches!(output, DtlsOutput::Packet(p) if p.len() == 100));
+    }
+
+    fn poll_timeout_deadline(dtls: &mut OsslDtlsInstance) -> Instant {
+        let mut buf = [0; 2048];
+        match dtls.poll_output(&mut buf) {
+            DtlsOutput::Timeout(deadline) => deadline,
+            other => panic!("expected Timeout after draining packets, got {other:?}"),
+        }
+    }
+
+    fn wait_for_retransmit(dtls: &mut OsslDtlsInstance) -> Vec<Vec<u8>> {
+        let limit = Instant::now() + Duration::from_millis(2500);
+        loop {
+            let now = Instant::now();
+            assert!(
+                now < limit,
+                "DTLS flight was not retransmitted before timeout"
+            );
+            let deadline = poll_timeout_deadline(dtls);
+            assert!(
+                deadline < now + Duration::from_secs(60),
+                "expected active handshake timeout, got idle deadline"
+            );
+            let sleep_for = deadline
+                .saturating_duration_since(now)
+                .min(limit.saturating_duration_since(now));
+            if !sleep_for.is_zero() {
+                std::thread::sleep(sleep_for);
+            }
+            dtls.handle_timeout(Instant::now()).unwrap();
+            let (packets, _) = drain_output(dtls);
+            if !packets.is_empty() {
+                return packets;
+            }
+        }
+    }
+
+    fn complete_handshake(client: &mut OsslDtlsInstance, server: &mut OsslDtlsInstance) {
+        for _ in 0..HANDSHAKE_ROUNDS {
+            for packet in drain_output(client).0 {
+                server.handle_packet(&packet).unwrap();
+            }
+            for packet in drain_output(server).0 {
+                client.handle_packet(&packet).unwrap();
+            }
+            if client.inner.is_connected() && server.inner.is_connected() {
+                drain_output(client);
+                drain_output(server);
+                return;
+            }
+        }
+        panic!("DTLS handshake did not complete");
+    }
+
+    #[test]
+    fn preserves_handshake_timeout_across_repeated_polls() {
+        let mut client = new_instance(true);
+        client.handle_packet(&[]).unwrap();
+
+        let mut buf = [0; 2048];
+        let mut saw_packet = false;
+        let first_timeout = loop {
+            match client.poll_output(&mut buf) {
+                DtlsOutput::Packet(_) => saw_packet = true,
+                DtlsOutput::Timeout(deadline) => break deadline,
+                other => panic!("unexpected output while waiting for ClientHello: {other:?}"),
+            }
+        };
+        assert!(saw_packet, "active client should emit ClientHello");
+
+        let second_timeout = poll_timeout_deadline(&mut client);
+        assert_eq!(
+            second_timeout, first_timeout,
+            "repeated poll_output calls must preserve the pending handshake timeout"
+        );
+    }
+
+    #[test]
+    fn retransmits_dropped_client_hello() {
+        let mut client = new_instance(true);
+        let mut server = new_instance(false);
+        client.handle_packet(&[]).unwrap();
+
+        // Drop the initial ClientHello.
+        let (initial, _) = drain_output(&mut client);
+        assert!(
+            !initial.is_empty(),
+            "client should emit initial ClientHello"
+        );
+
+        // Drive OpenSSL's DTLS timer until it retransmits ClientHello.
+        let retransmitted = wait_for_retransmit(&mut client);
+        for packet in retransmitted {
+            server.handle_packet(&packet).unwrap();
+        }
+
+        complete_handshake(&mut client, &mut server);
+
+        // Once connected, OpenSSL stops the handshake timer and poll_output returns idle.
+        let now = Instant::now();
+        client.handle_timeout(now).unwrap();
+        assert!(
+            poll_timeout_deadline(&mut client) >= now + Duration::from_secs(3000),
+            "connected session should return idle timeout"
+        );
+
+        client.send_application_data(b"after-retransmit").unwrap();
+        for packet in drain_output(&mut client).0 {
+            server.handle_packet(&packet).unwrap();
+        }
+        assert_eq!(
+            drain_output(&mut server).1,
+            [Event::Data(b"after-retransmit".to_vec())]
+        );
+    }
+
+    #[test]
+    fn retransmits_dropped_server_hello() {
+        let mut client = new_instance(true);
+        let mut server = new_instance(false);
+        client.handle_packet(&[]).unwrap();
+
+        for packet in drain_output(&mut client).0 {
+            server.handle_packet(&packet).unwrap();
+        }
+
+        // Drop the server's initial ServerHello flight.
+        let (server_flight, _) = drain_output(&mut server);
+        assert!(
+            !server_flight.is_empty(),
+            "server should emit initial ServerHello flight"
+        );
+
+        let retransmitted = wait_for_retransmit(&mut server);
+        for packet in retransmitted {
+            client.handle_packet(&packet).unwrap();
+        }
+
+        complete_handshake(&mut client, &mut server);
     }
 }
