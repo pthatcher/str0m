@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::Rtc;
+use crate::bwe::BweController;
 use crate::config::DtlsCert;
 use crate::crypto::CryptoProvider;
 use crate::crypto::dtls::DtlsVersion;
@@ -47,6 +48,7 @@ pub struct RtcConfig {
     pub(crate) intervals: RtcpReportIntervals,
     pub(crate) bwe_config: Option<BweConfig>,
     pub(crate) bwe_smoothing: bool,
+    pub(crate) bwe_controller_factory: Option<BweControllerFactory>,
     pub(crate) reordering_size_audio: usize,
     pub(crate) reordering_size_video: usize,
     pub(crate) reordering_timeout_audio: Option<Duration>,
@@ -66,6 +68,30 @@ pub struct RtcConfig {
 #[derive(Debug, Clone)]
 pub(crate) struct BweConfig {
     pub(crate) initial_bitrate: Bitrate,
+}
+
+#[derive(Clone)]
+pub(crate) struct BweControllerFactory(
+    Arc<dyn Fn(Bitrate) -> Box<dyn BweController> + Send + Sync>,
+);
+
+impl BweControllerFactory {
+    pub(crate) fn new<F>(f: F) -> Self
+    where
+        F: Fn(Bitrate) -> Box<dyn BweController> + Send + Sync + 'static,
+    {
+        Self(Arc::new(f))
+    }
+
+    pub(crate) fn create(&self, initial_bitrate: Bitrate) -> Box<dyn BweController> {
+        (self.0)(initial_bitrate)
+    }
+}
+
+impl fmt::Debug for BweControllerFactory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("BweControllerFactory(..)")
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -581,6 +607,18 @@ impl RtcConfig {
         self.bwe_smoothing
     }
 
+    /// Install a custom [`BweController`] factory for send-side congestion control.
+    ///
+    /// Only applies when BWE is enabled with [`Self::enable_bwe()`]. When unset,
+    /// str0m uses its built-in GoogCC estimator.
+    pub fn set_bwe_controller<F>(mut self, factory: F) -> Self
+    where
+        F: Fn(Bitrate) -> Box<dyn BweController> + Send + Sync + 'static,
+    {
+        self.bwe_controller_factory = Some(BweControllerFactory::new(factory));
+        self
+    }
+
     /// Sets the number of packets held back for reordering audio packets.
     ///
     /// Str0m tries to deliver the frames in order. This number determines how many
@@ -990,6 +1028,7 @@ impl Default for RtcConfig {
             },
             bwe_config: None,
             bwe_smoothing: true,
+            bwe_controller_factory: None,
             reordering_size_audio: 15,
             reordering_size_video: 30,
             reordering_timeout_audio: Some(Duration::from_secs(1)),

@@ -50,6 +50,10 @@ pub struct LeakyBucketPacer {
     completed_probe: Option<TwccClusterId>,
     /// Gates poll_queue() until handle_timeout() is called after packet emission.
     needs_timeout_before_next_poll: bool,
+    /// Current tracked bytes in flight from the BWE controller.
+    in_flight_bytes: usize,
+    /// Optional congestion-window limit on bytes in flight.
+    max_in_flight_bytes: Option<usize>,
 }
 
 impl Pacer for LeakyBucketPacer {
@@ -63,6 +67,11 @@ impl Pacer for LeakyBucketPacer {
         self.padding_bitrate = padding_bitrate;
 
         // bitrate will be updated on next handle_timeout().
+    }
+
+    fn set_in_flight_limit(&mut self, in_flight: usize, limit: Option<usize>) {
+        self.in_flight_bytes = in_flight;
+        self.max_in_flight_bytes = limit;
     }
 
     fn poll_timeout(&self) -> (Option<Instant>, Reason) {
@@ -142,6 +151,9 @@ impl Pacer for LeakyBucketPacer {
 
     fn register_send(&mut self, now: Instant, packet_size: DataSize, _from: MidRid) {
         self.last_emitted = Some(now);
+        self.in_flight_bytes = self
+            .in_flight_bytes
+            .saturating_add(packet_size.as_bytes_usize());
 
         self.media_debt += packet_size;
         self.media_debt = self
@@ -182,7 +194,14 @@ impl LeakyBucketPacer {
             probe_queue: VecDeque::new(),
             completed_probe: None,
             needs_timeout_before_next_poll: true,
+            in_flight_bytes: 0,
+            max_in_flight_bytes: None,
         }
+    }
+
+    fn is_cwnd_blocked(&self) -> bool {
+        self.max_in_flight_bytes
+            .is_some_and(|limit| self.in_flight_bytes >= limit)
     }
 
     /// Start executing a probe cluster.
@@ -273,6 +292,11 @@ impl LeakyBucketPacer {
             return Some(((queued_at, PacerReason::Unpaced), Some(qs)));
         }
 
+        // Hold paced media and padding while congestion window is full.
+        if self.is_cwnd_blocked() {
+            return None;
+        }
+
         let non_empty_queue = {
             let non_empty_queues = self
                 .queue_states
@@ -360,6 +384,12 @@ impl LeakyBucketPacer {
             self.pacing_bitrate
         };
 
+        // When CWND pushback is active, do not override pacing rate upward to force-drain
+        // queues into a congested bottleneck.
+        if self.max_in_flight_bytes.is_some() {
+            return;
+        }
+
         let (queue_time, queued_packets, queue_size) =
             self.queue_states
                 .iter()
@@ -400,6 +430,10 @@ impl LeakyBucketPacer {
     /// Returns `Some(PaddingRequest)` if padding is enabled and the current queue state
     /// allows padding, otherwise returns `None`.
     fn maybe_create_padding_request(&mut self, now: Instant) -> Option<PaddingRequest> {
+        if self.is_cwnd_blocked() {
+            return None;
+        }
+
         // Queues must be empty.
         let all_queues_empty = self
             .queue_states

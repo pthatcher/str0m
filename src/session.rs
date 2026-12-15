@@ -182,10 +182,13 @@ impl Session {
         while *id > MAX_ID {
             id = (*id >> 1).into();
         }
-        let (pacer, bwe) = if let Some(config) = &config.bwe_config {
-            let rate = config.initial_bitrate;
+        let (pacer, bwe) = if let Some(bwe_cfg) = &config.bwe_config {
+            let rate = bwe_cfg.initial_bitrate;
             let pacer = PacerImpl::leaky_bucket(rate * 2.0);
-            let bwe = Bwe::new(rate);
+            let bwe = match &config.bwe_controller_factory {
+                Some(factory) => Bwe::new_custom(factory.create(rate)),
+                None => Bwe::new(rate),
+            };
             (pacer, Some(bwe))
         } else {
             (PacerImpl::null(), None)
@@ -392,6 +395,8 @@ impl Session {
             bwe.end_probe(now, cluster_id);
             self.streams.set_probe_media(None);
         }
+
+        self.configure_pacer(Some(now));
         probe_media
     }
 
@@ -1022,7 +1027,7 @@ impl Session {
         // Not in the above if due to lifetime issues, still okay because the method
         // doesn't do anything when BWE isn't configured.
         if need_configure_pacer {
-            self.configure_pacer();
+            self.configure_pacer(Some(now));
         }
 
         if !may_move_timeout {
@@ -1326,9 +1331,12 @@ impl Session {
         // Update BWE subsystem
         if let Some(bwe) = self.bwe.as_mut() {
             if twcc_enabled {
-                bwe.on_twcc_packet_sent(now);
+                bwe.on_twcc_packet_sent(twcc_seq.into(), payload_size.into(), now);
             }
             bwe.on_media_sent(payload_size.into(), is_padding, now);
+            let pacing = bwe.pacing_config(now);
+            self.pacer
+                .set_in_flight_limit(pacing.bytes_in_flight, pacing.max_data_in_flight);
         }
 
         if !is_padding && !header.ssrc.is_probe() {
@@ -1447,14 +1455,21 @@ impl Session {
     pub fn set_bwe_bitrate(&mut self, minimum: Bitrate, desired: Bitrate) {
         if let Some(bwe) = self.bwe.as_mut() {
             bwe.set_bitrate(minimum, desired);
-            self.configure_pacer();
+            self.configure_pacer(None);
         }
     }
 
     pub fn reset_bwe(&mut self, init_bitrate: Bitrate) {
         if let Some(bwe) = self.bwe.as_mut() {
             bwe.reset(init_bitrate);
-            self.configure_pacer();
+            self.configure_pacer(None);
+        }
+    }
+
+    pub fn report_ecn_ce(&mut self, ce_packets: u32, delivered_packets: u32, now: Instant) {
+        if let Some(bwe) = self.bwe.as_mut() {
+            bwe.on_ecn_ce(ce_packets, delivered_packets, now);
+            self.configure_pacer(Some(now));
         }
     }
 
@@ -1476,7 +1491,7 @@ impl Session {
         self.streams.remove_streams_by_mid(mid);
     }
 
-    fn configure_pacer(&mut self) {
+    fn configure_pacer(&mut self, now: Option<Instant>) {
         let Some(bwe) = self.bwe.as_mut() else {
             return;
         };
@@ -1487,6 +1502,7 @@ impl Session {
         };
         let is_overuse = bwe.is_overusing();
         let minimum = bwe.minimum_bitrate();
+        let custom_pacing = now.map(|t| bwe.pacing_config(t));
 
         let has_active_media = self.has_active_outgoing_media();
 
@@ -1495,8 +1511,15 @@ impl Session {
             self.pacer_control
                 .calculate(has_active_media, current_estimate, is_overuse, minimum);
 
+        let pacing_rate = custom_pacing
+            .and_then(|c| c.pacing_rate)
+            .unwrap_or(result.pacing_rate);
         self.pacer.set_padding_rate(result.padding_rate);
-        self.pacer.set_pacing_rate(result.pacing_rate);
+        self.pacer.set_pacing_rate(pacing_rate);
+        if let Some(c) = custom_pacing {
+            self.pacer
+                .set_in_flight_limit(c.bytes_in_flight, c.max_data_in_flight);
+        }
     }
 
     fn has_active_outgoing_media(&self) -> bool {

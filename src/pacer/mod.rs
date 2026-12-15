@@ -70,6 +70,13 @@ impl Pacer for PacerImpl {
         }
     }
 
+    fn set_in_flight_limit(&mut self, in_flight: usize, limit: Option<usize>) {
+        match self {
+            PacerImpl::Null(v) => v.set_in_flight_limit(in_flight, limit),
+            PacerImpl::LeakyBucket(v) => v.set_in_flight_limit(in_flight, limit),
+        }
+    }
+
     fn poll_timeout(&self) -> (Option<Instant>, Reason) {
         match self {
             PacerImpl::Null(v) => v.poll_timeout(),
@@ -114,6 +121,12 @@ pub trait Pacer {
 
     /// Set the padding bitrate to send when there's no media to send
     fn set_padding_rate(&mut self, padding_bitrate: Bitrate);
+
+    /// Set the current bytes in flight and optional congestion-window cap.
+    ///
+    /// When `limit` is `Some(max)` and `in_flight >= max`, paced media and padding
+    /// are held back until acknowledgements reduce `in_flight` below `max`.
+    fn set_in_flight_limit(&mut self, _in_flight: usize, _limit: Option<usize>) {}
 
     /// Poll for a timeout.
     fn poll_timeout(&self) -> (Option<Instant>, Reason);

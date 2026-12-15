@@ -1,9 +1,83 @@
 //! Bandwidth estimation.
 
+use std::panic::{RefUnwindSafe, UnwindSafe};
+use std::time::Instant;
+
 use crate::poll::RtcMut;
 use crate::{Rtc, rtp_::Mid};
 
 pub use crate::rtp_::Bitrate;
+
+/// Feedback for a single TWCC-tracked packet passed to a [`BweController`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BwePacketFeedback {
+    /// Transport-wide sequence number.
+    pub seq: u64,
+    /// Payload size in bytes.
+    pub size: usize,
+    /// Local time when the packet was sent.
+    pub local_send_time: Instant,
+    /// Local time when the feedback report arrived.
+    pub local_recv_time: Instant,
+    /// Remote arrival time reported in TWCC, or `None` if the packet was lost.
+    pub remote_recv_time: Option<Instant>,
+    /// Optional probe cluster identifier.
+    pub cluster_id: Option<u64>,
+}
+
+/// Pacing and congestion-window directives produced by a [`BweController`].
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct BwePacingConfig {
+    /// Target pacing bitrate. `None` uses str0m's default pacing calculation.
+    pub pacing_rate: Option<Bitrate>,
+    /// Maximum bytes allowed in flight before the pacer holds paced media packets.
+    /// `None` disables congestion-window pushback.
+    pub max_data_in_flight: Option<usize>,
+    /// Current tracked bytes in flight (used together with `max_data_in_flight`).
+    pub bytes_in_flight: usize,
+}
+
+/// Pluggable send-side bandwidth estimation and congestion controller.
+///
+/// Implementations are sans-I/O: all timestamps come from `now: Instant` arguments.
+pub trait BweController: Send + Sync + UnwindSafe + RefUnwindSafe {
+    /// Process a batch of TWCC packet feedback records.
+    fn on_feedback(&mut self, packets: &[BwePacketFeedback], now: Instant);
+
+    /// Advance periodic controller state at `now`.
+    fn handle_timeout(&mut self, desired_bitrate: Bitrate, now: Instant);
+
+    /// Next deadline at which [`Self::handle_timeout`] should be called, if any.
+    fn poll_timeout(&self) -> Option<Instant>;
+
+    /// Latest target bitrate estimate, if available.
+    fn last_estimate(&self) -> Option<Bitrate>;
+
+    /// Whether the controller is currently signaling congestion / overuse.
+    fn is_overusing(&self) -> bool {
+        false
+    }
+
+    /// Notify the controller that a media or padding packet was transmitted.
+    fn on_media_sent(&mut self, _bytes: usize, _is_padding: bool, _now: Instant) {}
+
+    /// Notify the controller that a TWCC-tracked packet was transmitted.
+    fn on_twcc_packet_sent(&mut self, _seq: u64, _bytes: usize, _now: Instant) {}
+
+    /// Notify the controller of L4S / ECN-CE marks observed on the path.
+    fn on_ecn_ce(&mut self, _ce_packets: u32, _delivered_packets: u32, _now: Instant) {}
+
+    /// Configure minimum and desired bitrate bounds.
+    fn set_bitrate(&mut self, _minimum: Bitrate, _desired: Bitrate) {}
+
+    /// Reset controller state to a new initial bitrate.
+    fn reset(&mut self, initial_bitrate: Bitrate);
+
+    /// Optional pacing and congestion-window pushback directives.
+    fn pacing_config(&self, _now: Instant) -> BwePacingConfig {
+        BwePacingConfig::default()
+    }
+}
 
 #[derive(Debug, PartialEq)]
 #[non_exhaustive]
@@ -103,5 +177,14 @@ impl<'a> Bwe<'a> {
         m.session.reset_bwe(init_bitrate);
         // Resetting the estimator moves no output, only timers.
         m.no_events();
+    }
+
+    /// Report L4S / ECN-CE marks observed on the forward path.
+    ///
+    /// Controllers that support RFC 9330 L4S ECN (such as SCReAM v2) use this
+    /// feedback to update their CE marking fraction and congestion window.
+    pub fn report_ecn_ce(&mut self, ce_packets: u32, delivered_packets: u32, now: Instant) {
+        let mut m = self.0.mutate();
+        m.session.report_ecn_ce(ce_packets, delivered_packets, now);
     }
 }
