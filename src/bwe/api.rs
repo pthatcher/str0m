@@ -6,7 +6,19 @@ use std::time::Instant;
 use crate::poll::RtcMut;
 use crate::{Rtc, rtp_::Mid};
 
+pub use crate::bwe_::scream::ScreamV2;
 pub use crate::rtp_::Bitrate;
+
+/// Built-in send-side bandwidth estimation algorithm selectable in [`crate::RtcConfig`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum BweAlgorithm {
+    /// Default Google Congestion Control (GoogCC) estimator.
+    #[default]
+    GoogCc,
+    /// Clean-room SCReAM v2 (`draft-johansson-ccwg-rfc8298bis-screamv2-04`) with L4S ECN.
+    ScreamV2,
+}
 
 /// Feedback for a single TWCC-tracked packet passed to a [`BweController`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

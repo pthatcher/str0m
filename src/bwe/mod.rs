@@ -29,6 +29,7 @@ mod loss_controller;
 mod macros;
 mod probe;
 mod robust_throughput_estimator;
+pub(crate) mod scream;
 mod smoother;
 mod time;
 

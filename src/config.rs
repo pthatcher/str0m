@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::Rtc;
-use crate::bwe::BweController;
+use crate::bwe::{BweAlgorithm, BweController, ScreamV2};
 use crate::config::DtlsCert;
 use crate::crypto::CryptoProvider;
 use crate::crypto::dtls::DtlsVersion;
@@ -48,6 +48,7 @@ pub struct RtcConfig {
     pub(crate) intervals: RtcpReportIntervals,
     pub(crate) bwe_config: Option<BweConfig>,
     pub(crate) bwe_smoothing: bool,
+    pub(crate) bwe_algorithm: BweAlgorithm,
     pub(crate) bwe_controller_factory: Option<BweControllerFactory>,
     pub(crate) reordering_size_audio: usize,
     pub(crate) reordering_size_video: usize,
@@ -610,13 +611,33 @@ impl RtcConfig {
     /// Install a custom [`BweController`] factory for send-side congestion control.
     ///
     /// Only applies when BWE is enabled with [`Self::enable_bwe()`]. When unset,
-    /// str0m uses its built-in GoogCC estimator.
+    /// str0m uses the algorithm selected by [`Self::set_bwe_algorithm()`].
     pub fn set_bwe_controller<F>(mut self, factory: F) -> Self
     where
         F: Fn(Bitrate) -> Box<dyn BweController> + Send + Sync + 'static,
     {
         self.bwe_controller_factory = Some(BweControllerFactory::new(factory));
         self
+    }
+
+    /// Select the built-in send-side BWE algorithm.
+    ///
+    /// Defaults to [`BweAlgorithm::GoogCc`]. Setting [`BweAlgorithm::ScreamV2`]
+    /// installs str0m's clean-room SCReAM v2 controller via the [`BweController`] trait.
+    pub fn set_bwe_algorithm(mut self, algorithm: BweAlgorithm) -> Self {
+        self.bwe_algorithm = algorithm;
+        self.bwe_controller_factory = match algorithm {
+            BweAlgorithm::GoogCc => None,
+            BweAlgorithm::ScreamV2 => Some(BweControllerFactory::new(|init| {
+                Box::new(ScreamV2::new(init))
+            })),
+        };
+        self
+    }
+
+    /// Returns the built-in BWE algorithm selected via [`Self::set_bwe_algorithm()`].
+    pub fn bwe_algorithm(&self) -> BweAlgorithm {
+        self.bwe_algorithm
     }
 
     /// Sets the number of packets held back for reordering audio packets.
@@ -1028,6 +1049,7 @@ impl Default for RtcConfig {
             },
             bwe_config: None,
             bwe_smoothing: true,
+            bwe_algorithm: BweAlgorithm::GoogCc,
             bwe_controller_factory: None,
             reordering_size_audio: 15,
             reordering_size_video: 30,
