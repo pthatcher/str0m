@@ -623,14 +623,19 @@ impl RtcConfig {
     /// Select the built-in send-side BWE algorithm.
     ///
     /// Defaults to [`BweAlgorithm::GoogCc`]. Setting [`BweAlgorithm::ScreamV2`]
-    /// installs str0m's clean-room SCReAM v2 controller via the [`BweController`] trait.
+    /// installs str0m's clean-room SCReAM v2 controller via the [`BweController`] trait
+    /// and disables the 3-second [`Self::set_bwe_smoothing()`] moving average so the
+    /// encoder tracks SCReAM v2's RTT-timescale target bitrate immediately.
     pub fn set_bwe_algorithm(mut self, algorithm: BweAlgorithm) -> Self {
         self.bwe_algorithm = algorithm;
         self.bwe_controller_factory = match algorithm {
             BweAlgorithm::GoogCc => None,
-            BweAlgorithm::ScreamV2 => Some(BweControllerFactory::new(|init| {
-                Box::new(ScreamV2::new(init))
-            })),
+            BweAlgorithm::ScreamV2 => {
+                self.bwe_smoothing = false;
+                Some(BweControllerFactory::new(|init| {
+                    Box::new(ScreamV2::new(init))
+                }))
+            }
         };
         self
     }

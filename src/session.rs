@@ -1519,6 +1519,7 @@ impl Session {
         if let Some(c) = custom_pacing {
             self.pacer
                 .set_in_flight_limit(c.bytes_in_flight, c.max_data_in_flight);
+            self.pacer.set_max_burst_interval(c.max_burst_interval);
         }
     }
 

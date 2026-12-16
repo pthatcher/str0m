@@ -1,4 +1,4 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::Reason;
 use crate::bwe_::ProbeClusterConfig;
@@ -77,6 +77,13 @@ impl Pacer for PacerImpl {
         }
     }
 
+    fn set_max_burst_interval(&mut self, interval: Option<Duration>) {
+        match self {
+            PacerImpl::Null(v) => v.set_max_burst_interval(interval),
+            PacerImpl::LeakyBucket(v) => v.set_max_burst_interval(interval),
+        }
+    }
+
     fn poll_timeout(&self) -> (Option<Instant>, Reason) {
         match self {
             PacerImpl::Null(v) => v.poll_timeout(),
@@ -127,6 +134,10 @@ pub trait Pacer {
     /// When `limit` is `Some(max)` and `in_flight >= max`, paced media and padding
     /// are held back until acknowledgements reduce `in_flight` below `max`.
     fn set_in_flight_limit(&mut self, _in_flight: usize, _limit: Option<usize>) {}
+
+    /// Override the maximum burst interval for paced media packets.
+    /// `Some(Duration::ZERO)` enables smooth per-packet pacing.
+    fn set_max_burst_interval(&mut self, _interval: Option<Duration>) {}
 
     /// Poll for a timeout.
     fn poll_timeout(&self) -> (Option<Instant>, Reason);

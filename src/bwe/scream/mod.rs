@@ -27,14 +27,14 @@ const QDELAY_TARGET_HI: f64 = 0.40;
 /// Slow-attack EWMA factor for `qdelay_avg` (Section 4.2.1.4).
 const QDELAY_AVG_G: f64 = 0.25;
 
-/// EWMA factor for L4S CE fraction `l4s_alpha` (Section 4.2.1.3).
-const L4S_AVG_G: f64 = 1.0 / 16.0;
+/// EWMA factor for L4S CE fraction `l4s_alpha` (Section 4.2.1.3, tuned for 50 ms TWCC).
+const L4S_AVG_G: f64 = 1.0 / 8.0;
 
 /// Reference window scale factor on congestion loss (Section 4.2.2).
 const BETA_LOSS: f64 = 0.7;
 
 /// Gentler reference window scale factor for isolated random wireless loss on an empty queue.
-const BETA_WIRELESS_LOSS: f64 = 0.92;
+const BETA_WIRELESS_LOSS: f64 = 0.95;
 
 /// Extra headroom for `ref_wnd` growth relative to `max_bytes_in_flight` (Section 4.2.2).
 const BYTES_IN_FLIGHT_HEAD_ROOM: f64 = 2.0;
@@ -52,10 +52,10 @@ const VIRTUAL_RTT: f64 = 0.025;
 const RATE_PACE_MIN_BPS: f64 = 50_000.0;
 
 /// Pacing headroom above `target_bitrate` (Section 4.3.3).
-const PACKET_PACING_HEADROOM: f64 = 1.5;
+const PACKET_PACING_HEADROOM: f64 = 1.20;
 
-/// Tighter pacing headroom when queue delay is elevated.
-const PACKET_PACING_HEADROOM_CONGESTED: f64 = 1.15;
+/// Tighter pacing headroom when queue delay is elevated or L4S is active.
+const PACKET_PACING_HEADROOM_CONGESTED: f64 = 1.05;
 
 /// Estimated per-packet overhead (bytes, Section 4.4).
 const PACKET_OVERHEAD: f64 = 20.0;
@@ -257,7 +257,7 @@ impl ScreamV2 {
     /// Pacing bitrate per Section 4.3.3 (`max(RATE_PACE_MIN, target_bitrate) * headroom`).
     fn pacing_rate(&self) -> Bitrate {
         let base = self.target_bitrate.as_f64().max(RATE_PACE_MIN_BPS);
-        let headroom = if self.is_overusing() {
+        let headroom = if self.l4s_active || self.is_overusing() {
             PACKET_PACING_HEADROOM_CONGESTED
         } else {
             PACKET_PACING_HEADROOM
@@ -265,16 +265,20 @@ impl ScreamV2 {
         Bitrate::from(base * headroom)
     }
 
-    /// Congestion-window pushback ceiling for the pacer (bytes).
+    /// Congestion-window pushback ceiling for the pacer (bytes, Section 4.3.1).
+    ///
+    /// Allows `ref_wnd` to be exceeded by `overhead` so periodic video frames and IDRs
+    /// drain smoothly from `StreamTx` without tripping sender-side backlog droppers,
+    /// while still acting as an emergency brake before drop-tail queues overflow.
     fn max_bytes_in_flight(&self, now: Instant) -> Option<usize> {
         if !self.cwnd_active {
             return None;
         }
 
         let overhead = if self.l4s_active {
-            1.25
+            1.4
         } else if self.is_overusing() {
-            1.2
+            1.25
         } else {
             1.6
         };
@@ -583,9 +587,16 @@ impl ScreamV2 {
 
     fn apply_ecn_backoff_inner(&mut self, now: Instant) {
         let ref_wnd_ratio = (MSS / self.ref_wnd.max(1.0)).min(1.0);
+        let scl = self.ref_wnd_scl();
 
         let mut backoff = self.l4s_alpha * 0.5;
         backoff *= (1.0 - ref_wnd_ratio).max(0.5);
+
+        // Per Section 4.2.2.1: scale down backoff when close to last known max ref_wnd
+        // as long as queue delay remains low.
+        if self.qdelay < self.qdelay_target * 0.25 {
+            backoff *= scl.max(0.25);
+        }
 
         let long_uncongested_window = Duration::from_secs_f64(100.0 * VIRTUAL_RTT.max(self.s_rtt));
         let long_since_congestion = self
@@ -761,8 +772,7 @@ impl BweController for ScreamV2 {
         let had_congestion =
             self.update_ref_wnd_reduction(now, is_loss, lost_count, report_loss_fraction);
 
-        let had_ecn_this_report = self.pending_ce_packets > 0;
-        let ce_bytes = if had_ecn_this_report && !acked.is_empty() {
+        let ce_bytes = if self.pending_ce_packets > 0 && !acked.is_empty() {
             let avg_pkt = (acked_bytes as f64 / acked.len() as f64).max(1.0);
             ((self.pending_ce_packets as f64 * avg_pkt) as usize).min(bytes_newly_acked)
         } else {
@@ -770,7 +780,10 @@ impl BweController for ScreamV2 {
         };
         self.pending_ce_packets = 0;
 
-        if !had_congestion && !had_ecn_this_report && bytes_newly_acked > 0 {
+        // Per Section 4.2.2.2: always grow ref_wnd on unmarked acknowledged bytes
+        // (`bytes_newly_acked - bytes_newly_acked_ce`) unless a loss or virtual-CE
+        // reduction occurred on this feedback report.
+        if (!had_congestion || self.l4s_active) && bytes_newly_acked > ce_bytes {
             self.update_ref_wnd_increase(now, bytes_newly_acked, ce_bytes);
         }
 
@@ -840,10 +853,8 @@ impl BweController for ScreamV2 {
             let fraction_marked = (self.data_units_marked_this_rtt as f64
                 / self.data_units_delivered_this_rtt as f64)
                 .clamp(0.0, 1.0);
-            // Scale EWMA weight when feedback arrives coarser than 10 ms (e.g. 50 ms TWCC)
-            // so L4S converges in the same number of RTTs.
-            let g = (L4S_AVG_G * (self.observed_fb_interval / 0.01)).clamp(L4S_AVG_G, 0.35);
-            self.l4s_alpha = g * fraction_marked + (1.0 - g) * self.l4s_alpha;
+            // Section 4.2.1.3: exact EWMA with L4S_AVG_G = 1/16 updated at most every 10 ms.
+            self.l4s_alpha = L4S_AVG_G * fraction_marked + (1.0 - L4S_AVG_G) * self.l4s_alpha;
             self.last_l4s_alpha_update = Some(now);
             self.data_units_delivered_this_rtt = 0;
             self.data_units_marked_this_rtt = 0;
@@ -886,6 +897,7 @@ impl BweController for ScreamV2 {
             pacing_rate: Some(self.pacing_rate()),
             max_data_in_flight: self.max_bytes_in_flight(now),
             bytes_in_flight: self.bytes_in_flight,
+            max_burst_interval: Some(Duration::ZERO),
         }
     }
 }

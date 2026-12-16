@@ -54,6 +54,8 @@ pub struct LeakyBucketPacer {
     in_flight_bytes: usize,
     /// Optional congestion-window limit on bytes in flight.
     max_in_flight_bytes: Option<usize>,
+    /// Optional cap on the burst interval (`Some(Duration::ZERO)` for per-packet pacing).
+    max_burst_interval: Option<Duration>,
 }
 
 impl Pacer for LeakyBucketPacer {
@@ -72,6 +74,10 @@ impl Pacer for LeakyBucketPacer {
     fn set_in_flight_limit(&mut self, in_flight: usize, limit: Option<usize>) {
         self.in_flight_bytes = in_flight;
         self.max_in_flight_bytes = limit;
+    }
+
+    fn set_max_burst_interval(&mut self, interval: Option<Duration>) {
+        self.max_burst_interval = interval;
     }
 
     fn poll_timeout(&self) -> (Option<Instant>, Reason) {
@@ -196,6 +202,7 @@ impl LeakyBucketPacer {
             needs_timeout_before_next_poll: true,
             in_flight_bytes: 0,
             max_in_flight_bytes: None,
+            max_burst_interval: None,
         }
     }
 
@@ -318,10 +325,14 @@ impl LeakyBucketPacer {
                     // Normal pacing: use relative offset based on debt
                     let drain_debt_time = self.media_debt / self.adjusted_bitrate;
                     // Limit the burst to MAX_BURST_SIZE so high bitrates don't overfill socket
-                    // buffers. Below ~12.6 Mbps this is PACING.
-                    let burst_interval = PACING.min(MAX_BURST_SIZE / self.adjusted_bitrate);
-                    let next_send_offset = if drain_debt_time >= burst_interval {
-                        // If we have incurred too much debt, wait for it to clear before sending.
+                    // buffers. Below ~12.6 Mbps this is PACING, unless overridden by the BWE
+                    // controller (e.g. Duration::ZERO for SCReAM v2 / L4S per-packet pacing).
+                    let max_burst = self.max_burst_interval.unwrap_or(PACING);
+                    let burst_interval = max_burst.min(MAX_BURST_SIZE / self.adjusted_bitrate);
+                    let next_send_offset = if drain_debt_time > burst_interval
+                        || (!burst_interval.is_zero() && drain_debt_time >= burst_interval)
+                    {
+                        // If we have incurred too much debt, wait for it to clear before sending
                         // again.
                         drain_debt_time
                     } else {

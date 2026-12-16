@@ -861,6 +861,7 @@ mod test {
                     pacing_rate: Some(self.est * 1.5),
                     max_data_in_flight: Some(12_000),
                     bytes_in_flight: self.sent_bytes,
+                    max_burst_interval: None,
                 }
             }
         }

@@ -1,7 +1,7 @@
 //! Bandwidth estimation.
 
 use std::panic::{RefUnwindSafe, UnwindSafe};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::poll::RtcMut;
 use crate::{Rtc, rtp_::Mid};
@@ -47,6 +47,10 @@ pub struct BwePacingConfig {
     pub max_data_in_flight: Option<usize>,
     /// Current tracked bytes in flight (used together with `max_data_in_flight`).
     pub bytes_in_flight: usize,
+    /// Optional cap on the pacer's burst interval. `Some(Duration::ZERO)` enables
+    /// smooth per-packet pacing (`t_pace = packet_size / pacing_rate`), as required
+    /// by SCReAM v2 (Section 4.3.3) and L4S. `None` keeps str0m's 40 ms default.
+    pub max_burst_interval: Option<Duration>,
 }
 
 /// Pluggable send-side bandwidth estimation and congestion controller.
