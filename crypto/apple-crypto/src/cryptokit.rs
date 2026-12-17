@@ -4,6 +4,41 @@ use std::ffi::c_void;
 use std::ptr::NonNull;
 
 unsafe extern "C" {
+    #[link_name = concat!(env!("STR0M_CRYPTOKIT_PREFIX"), "agreement_new")]
+    fn str0m_cryptokit_agreement_new(group: i32, output: *mut u8) -> *mut c_void;
+    #[link_name = concat!(env!("STR0M_CRYPTOKIT_PREFIX"), "agreement_free")]
+    fn str0m_cryptokit_agreement_free(context: *mut c_void);
+    #[link_name = concat!(env!("STR0M_CRYPTOKIT_PREFIX"), "agreement_complete")]
+    fn str0m_cryptokit_agreement_complete(
+        context: *mut c_void,
+        peer: *const u8,
+        count: usize,
+        output: *mut u8,
+    ) -> i32;
+    #[link_name = concat!(env!("STR0M_CRYPTOKIT_PREFIX"), "signing_new")]
+    fn str0m_cryptokit_signing_new(group: i32, scalar: *const u8, count: usize) -> *mut c_void;
+    #[link_name = concat!(env!("STR0M_CRYPTOKIT_PREFIX"), "signing_free")]
+    fn str0m_cryptokit_signing_free(context: *mut c_void);
+    #[link_name = concat!(env!("STR0M_CRYPTOKIT_PREFIX"), "signing_export")]
+    fn str0m_cryptokit_signing_export(context: *mut c_void, scalar: *mut u8, public_key: *mut u8);
+    #[link_name = concat!(env!("STR0M_CRYPTOKIT_PREFIX"), "sign")]
+    fn str0m_cryptokit_sign(
+        context: *mut c_void,
+        input: *const u8,
+        count: usize,
+        output: *mut u8,
+    ) -> usize;
+    #[link_name = concat!(env!("STR0M_CRYPTOKIT_PREFIX"), "verify")]
+    fn str0m_cryptokit_verify(
+        group: i32,
+        hash_size: usize,
+        public_key: *const u8,
+        public_count: usize,
+        input: *const u8,
+        count: usize,
+        signature: *const u8,
+        signature_count: usize,
+    ) -> i32;
     #[link_name = concat!(env!("STR0M_CRYPTOKIT_PREFIX"), "hash")]
     fn str0m_cryptokit_hash(size: usize, input: *const u8, count: usize, output: *mut u8);
     #[link_name = concat!(env!("STR0M_CRYPTOKIT_PREFIX"), "hmac")]
@@ -43,6 +78,196 @@ unsafe extern "C" {
     ) -> i32;
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Group {
+    X25519,
+    P256,
+    P384,
+}
+
+impl Group {
+    const fn id(self) -> i32 {
+        match self {
+            Self::X25519 => 29,
+            Self::P256 => 23,
+            Self::P384 => 24,
+        }
+    }
+
+    pub(crate) const fn public_len(self) -> usize {
+        match self {
+            Self::X25519 => 32,
+            Self::P256 => 65,
+            Self::P384 => 97,
+        }
+    }
+
+    const fn secret_len(self) -> usize {
+        match self {
+            Self::X25519 | Self::P256 => 32,
+            Self::P384 => 48,
+        }
+    }
+}
+
+pub(crate) struct Agreement {
+    context: NonNull<c_void>,
+    group: Group,
+}
+
+// SAFETY: The Swift context owns an immutable CryptoKit key without thread affinity.
+unsafe impl Send for Agreement {}
+unsafe impl Sync for Agreement {}
+
+impl Agreement {
+    pub(crate) fn new(group: Group, public_key: &mut [u8]) -> Result<Self, Error> {
+        if public_key.len() != group.public_len() {
+            return Err(Error::OutputTooSmall);
+        }
+        // SAFETY: The group fixes the output size, checked above. Rust owns the retained context.
+        let context = unsafe { str0m_cryptokit_agreement_new(group.id(), public_key.as_mut_ptr()) };
+        Ok(Self {
+            context: NonNull::new(context).ok_or(Error::OperationFailed)?,
+            group,
+        })
+    }
+
+    pub(crate) fn complete(&self, peer: &[u8], output: &mut [u8]) -> Result<usize, Error> {
+        if peer.len() != self.group.public_len() {
+            return Err(Error::InvalidKeyLength);
+        }
+        let len = self.group.secret_len();
+        if output.len() < len {
+            return Err(Error::OutputTooSmall);
+        }
+        // SAFETY: Context is live; borrowed input and fixed-size output are valid for the call.
+        let status = unsafe {
+            str0m_cryptokit_agreement_complete(
+                self.context.as_ptr(),
+                peer.as_ptr(),
+                peer.len(),
+                output.as_mut_ptr(),
+            )
+        };
+        if status != 0 {
+            return Err(Error::OperationFailed);
+        }
+        // RFC 8446 requires rejection of the all-zero X25519 shared secret.
+        use subtle::ConstantTimeEq;
+        if matches!(self.group, Group::X25519) && bool::from(output[..len].ct_eq(&[0; 32])) {
+            return Err(Error::OperationFailed);
+        }
+        Ok(len)
+    }
+}
+
+impl Drop for Agreement {
+    fn drop(&mut self) {
+        // SAFETY: Release the sole retained reference exactly once.
+        unsafe { str0m_cryptokit_agreement_free(self.context.as_ptr()) };
+    }
+}
+
+pub(crate) struct SigningKey {
+    context: NonNull<c_void>,
+    group: Group,
+}
+
+// SAFETY: The Swift context owns an immutable CryptoKit key without thread affinity.
+unsafe impl Send for SigningKey {}
+unsafe impl Sync for SigningKey {}
+
+impl SigningKey {
+    pub(crate) fn new(group: Group, scalar: &[u8]) -> Result<Self, Error> {
+        let invalid_scalar = !scalar.is_empty() && scalar.len() != group.secret_len();
+        if matches!(group, Group::X25519) || invalid_scalar {
+            return Err(Error::InvalidKeyLength);
+        }
+        // SAFETY: Swift copies the scalar (or generates a key for empty input).
+        let context =
+            unsafe { str0m_cryptokit_signing_new(group.id(), scalar.as_ptr(), scalar.len()) };
+        Ok(Self {
+            context: NonNull::new(context).ok_or(Error::OperationFailed)?,
+            group,
+        })
+    }
+
+    pub(crate) fn export(&self, scalar: &mut [u8], public_key: &mut [u8]) -> Result<(), Error> {
+        let valid_sizes =
+            scalar.len() == self.group.secret_len() && public_key.len() == self.group.public_len();
+        if !valid_sizes {
+            return Err(Error::OutputTooSmall);
+        }
+        // SAFETY: Both output sizes match the live context's curve.
+        unsafe {
+            str0m_cryptokit_signing_export(
+                self.context.as_ptr(),
+                scalar.as_mut_ptr(),
+                public_key.as_mut_ptr(),
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn sign(&self, data: &[u8], output: &mut [u8]) -> Result<usize, Error> {
+        // A DER ECDSA signature has two INTEGERs of at most scalar size + 1.
+        let max_len = 2 * self.group.secret_len() + 8;
+        if output.len() < max_len {
+            return Err(Error::OutputTooSmall);
+        }
+        // SAFETY: Live context, borrowed message, and room for the maximum DER signature.
+        let len = unsafe {
+            str0m_cryptokit_sign(
+                self.context.as_ptr(),
+                data.as_ptr(),
+                data.len(),
+                output.as_mut_ptr(),
+            )
+        };
+        if len == 0 || len > max_len {
+            return Err(Error::OperationFailed);
+        }
+        Ok(len)
+    }
+}
+
+impl Drop for SigningKey {
+    fn drop(&mut self) {
+        // SAFETY: Release the sole retained reference exactly once.
+        unsafe { str0m_cryptokit_signing_free(self.context.as_ptr()) };
+    }
+}
+
+pub(crate) fn verify(
+    group: Group,
+    hash_size: usize,
+    public_key: &[u8],
+    data: &[u8],
+    signature: &[u8],
+) -> Result<(), Error> {
+    let valid_key = !matches!(group, Group::X25519) && public_key.len() == group.public_len();
+    if !valid_key || !matches!(hash_size, 32 | 48) {
+        return Err(Error::InvalidKeyLength);
+    }
+    // SAFETY: All inputs remain borrowed for the call; Swift validates the point and DER.
+    let status = unsafe {
+        str0m_cryptokit_verify(
+            group.id(),
+            hash_size,
+            public_key.as_ptr(),
+            public_key.len(),
+            data.as_ptr(),
+            data.len(),
+            signature.as_ptr(),
+            signature.len(),
+        )
+    };
+    if status != 0 {
+        return Err(Error::AuthenticationFailed);
+    }
+    Ok(())
+}
+
 fn digest<const N: usize>(data: &[u8]) -> [u8; N] {
     assert!(matches!(N, 20 | 32 | 48));
     let mut output = [0; N];
@@ -56,10 +281,6 @@ pub(crate) fn sha1(data: &[u8]) -> [u8; 20] {
 }
 
 pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
-    digest(data)
-}
-
-pub(crate) fn sha384(data: &[u8]) -> [u8; 48] {
     digest(data)
 }
 
@@ -301,6 +522,63 @@ impl Drop for AesGcm {
 mod tests {
     use super::*;
 
+    #[test]
+    fn ecdsa_der_and_security_framework_interoperate() {
+        use der::{Decode, Encode};
+        use security_framework::key::{Algorithm, GenerateKeyOptions, KeyType, SecKey};
+
+        #[derive(der::Sequence)]
+        struct Signature<'a> {
+            r: der::asn1::UintRef<'a>,
+            s: der::asn1::UintRef<'a>,
+        }
+
+        for (group, bits, algorithm, hash_size) in [
+            (
+                Group::P256,
+                256,
+                Algorithm::ECDSASignatureMessageX962SHA256,
+                32,
+            ),
+            (
+                Group::P384,
+                384,
+                Algorithm::ECDSASignatureMessageX962SHA384,
+                48,
+            ),
+        ] {
+            let mut options = GenerateKeyOptions::default();
+            options.set_key_type(KeyType::ec());
+            options.set_size_in_bits(bits);
+            let legacy = SecKey::new(&options).unwrap();
+            let legacy_public = legacy.public_key().unwrap();
+            let exported = legacy.external_representation().unwrap();
+            let scalar = &exported[group.public_len()..];
+            let key = SigningKey::new(group, scalar).unwrap();
+            let mut private = vec![0; scalar.len()];
+            let mut public = vec![0; group.public_len()];
+            key.export(&mut private, &mut public).unwrap();
+            assert_eq!(private, scalar);
+            assert_eq!(public, &exported[..group.public_len()]);
+
+            let message = b"ECDSA transcript";
+            let mut output = [0; 104];
+            let count = key.sign(message, &mut output).unwrap();
+            let signature = &output[..count];
+            let decoded = Signature::from_der(signature).unwrap();
+            assert_eq!(decoded.to_der().unwrap(), signature);
+            legacy_public
+                .verify_signature(algorithm, message, signature)
+                .unwrap();
+            verify(group, hash_size, &public, message, signature).unwrap();
+            assert!(verify(group, hash_size, &public, b"tampered", signature).is_err());
+            assert!(verify(group, hash_size, &public, message, &signature[..count - 1]).is_err());
+            assert!(key.sign(message, &mut output[..8]).is_err());
+            let legacy_signature = legacy.create_signature(algorithm, message).unwrap();
+            verify(group, hash_size, &public, message, &legacy_signature).unwrap();
+        }
+    }
+
     fn hex(bytes: &[u8]) -> String {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
     }
@@ -308,11 +586,11 @@ mod tests {
     #[test]
     fn sha384_vectors() {
         assert_eq!(
-            hex(&sha384(b"")),
+            hex(&digest::<48>(b"")),
             "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b"
         );
         assert_eq!(
-            hex(&sha384(b"abc")),
+            hex(&digest::<48>(b"abc")),
             "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7"
         );
     }

@@ -1,7 +1,7 @@
 //! Apple CommonCrypto cryptographic provider for dimpl.
 //!
 //! This module implements the dimpl crypto provider traits using
-//! Apple's Security framework and CommonCrypto for cryptographic operations.
+//! Apple's CryptoKit and CommonCrypto for cryptographic operations.
 
 #![allow(unsafe_code)]
 
@@ -13,7 +13,7 @@ mod sign;
 
 use dimpl::crypto::{CryptoProvider, SecureRandom};
 
-/// Get the Apple Security Framework based crypto provider for dimpl.
+/// Get the Apple CryptoKit based crypto provider for dimpl.
 pub fn default_provider() -> CryptoProvider {
     CryptoProvider {
         cipher_suites: cipher_suite::ALL_CIPHER_SUITES,

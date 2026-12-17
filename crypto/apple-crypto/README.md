@@ -11,9 +11,11 @@ external Swift package dependencies. Cross-compiling for older macOS versions
 may require Swift compatibility libraries for the target architecture; the
 Command Line Tools may include only the host architecture.
 
-Hashes, HMAC and AES-GCM call CryptoKit directly through the bridge.
+Hashes, HMAC, AES-GCM, key agreement and ECDSA call CryptoKit directly through the bridge.
 CommonCrypto supplies AES-ECB for SRTP key derivation and DTLS record number
-protection; key and certificate operations use Security.framework.
+protection; Security.framework supplies secure random bytes. Key agreement supports
+X25519, P-256 and P-384. ECDSA uses P-256/SHA-256 or P-384/SHA-384 and DER-encoded
+signatures, including self-signed P-256 certificates and PKCS#8 private keys.
 
 The bridge borrows input buffers directly, including fragmented HMAC messages
 and SRTP associated data. AES-GCM ciphers retain their CryptoKit key between

@@ -1,8 +1,6 @@
 //! DTLS implementation using dimpl with Apple CommonCrypto backend.
 
 use dimpl::{Config, Dtls, DtlsCertificate};
-use security_framework::access_control::SecAccessControl;
-use security_framework::key::{GenerateKeyOptions, KeyType, SecKey};
 use std::sync::Arc;
 use std::time::Instant;
 use str0m_proto::crypto::CryptoError;
@@ -13,33 +11,13 @@ use str0m_proto::crypto::dtls::{DtlsCert, DtlsImplError, DtlsInstance, DtlsOutpu
 // Certificate Generation
 
 fn generate_certificate_impl() -> Result<DtlsCert, CryptoError> {
-    // Generate EC P-256 key pair using Security framework
-    let mut options = GenerateKeyOptions::default();
-    options.set_key_type(KeyType::ec());
-    options.set_size_in_bits(256);
-    let access_control = SecAccessControl::create_with_flags(0)
-        .map_err(|e| CryptoError::Other(format!("Failed to create access control: {e}")))?;
-    options.set_access_control(access_control);
-
-    let private_key = SecKey::new(&options)
-        .map_err(|e| CryptoError::Other(format!("Failed to generate key pair: {e}")))?;
-
-    // Get the public key
-    let public_key = private_key
-        .public_key()
-        .ok_or_else(|| CryptoError::Other("Failed to get public key".to_string()))?;
-
-    // Export the private key using the safe wrapper.
-    // For EC P-256, Apple exports: 04 || X (32 bytes) || Y (32 bytes) || D (32 bytes) = 97 bytes
-    let private_key_data = private_key
-        .external_representation()
-        .ok_or_else(|| CryptoError::Other("Failed to export private key".into()))?;
-
-    // Export the public key using the safe wrapper.
-    // For EC P-256, Apple exports: 04 || X (32 bytes) || Y (32 bytes) = 65 bytes
-    let public_key_data = public_key
-        .external_representation()
-        .ok_or_else(|| CryptoError::Other("Failed to export public key".into()))?;
+    let private_key = crate::cryptokit::SigningKey::new(crate::cryptokit::Group::P256, &[])
+        .map_err(|e| CryptoError::Other(format!("Failed to generate key pair: {e:?}")))?;
+    let mut scalar = [0; 32];
+    let mut public_key = [0; 65];
+    private_key
+        .export(&mut scalar, &mut public_key)
+        .map_err(|e| CryptoError::Other(format!("Failed to export key pair: {e:?}")))?;
 
     let mut serial = [0u8; 16];
     security_framework::random::SecRandom::default()
@@ -50,25 +28,17 @@ fn generate_certificate_impl() -> Result<DtlsCert, CryptoError> {
     let certificate = crate::cert::build_self_signed_certificate(
         "WebRTC",
         serial,
-        public_key_data.bytes(),
+        &public_key,
         |tbs_certificate| {
-            // Sign using ECDSA with SHA-256 directly with the generated key
-            private_key
-                .create_signature(
-                    security_framework::key::Algorithm::ECDSASignatureMessageX962SHA256,
-                    tbs_certificate,
-                )
-                .map_err(|e| CryptoError::Other(format!("Failed to sign: {e}")))
+            let mut signature = [0; 72];
+            let len = private_key
+                .sign(tbs_certificate, &mut signature)
+                .map_err(|e| CryptoError::Other(format!("Failed to sign: {e:?}")))?;
+            Ok(signature[..len].to_vec())
         },
     )?;
 
-    // Apple exports private key as: 04 || X (32 bytes) || Y (32 bytes) || D (32 bytes) = 97 bytes for P-256
-    // Apple exports public key as: 04 || X (32 bytes) || Y (32 bytes) = 65 bytes for P-256
-    // We need just the D (private scalar) for SEC1 format
-    let private_scalar = &private_key_data.bytes()[65..].try_into().map_err(|err| {
-        CryptoError::Other(format!("Unexpected Apple private key contents: {err:?}"))
-    })?;
-    let private_key_der = crate::cert::build_pkcs8(private_scalar, public_key_data.bytes())?;
+    let private_key_der = crate::cert::build_pkcs8(&scalar, &public_key)?;
 
     Ok(DtlsCert {
         certificate,
@@ -185,9 +155,67 @@ impl DtlsInstance for AppleCryptoDtlsInstance {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use std::time::Duration;
+
     #[test]
     fn generate_self_signed_certificate() {
         let cert = super::generate_certificate_impl().unwrap();
         assert_eq!(150, cert.private_key.len());
+    }
+
+    #[test]
+    fn handshake_and_application_data_for_both_versions() {
+        for version in [DtlsVersion::Dtls12, DtlsVersion::Dtls13] {
+            let now = Instant::now();
+            let cert = generate_certificate_impl().unwrap();
+            let provider = AppleCryptoDtlsProvider;
+            let mut client = provider.new_dtls(&cert, now, version, None).unwrap();
+            let mut server = provider.new_dtls(&cert, now, version, None).unwrap();
+            client.set_active(true);
+            server.set_active(false);
+            let mut connected = [false; 2];
+            let mut received = [false; 2];
+            let mut buffer = [0; 2048];
+            for tick in 0..100 {
+                let time = now + Duration::from_millis(tick * 10);
+                client.handle_timeout(time).unwrap();
+                server.handle_timeout(time).unwrap();
+                for side in 0..2 {
+                    let (sender, receiver) = if side == 0 {
+                        (&mut client, &mut server)
+                    } else {
+                        (&mut server, &mut client)
+                    };
+                    for _ in 0..100 {
+                        match sender.poll_output(&mut buffer) {
+                            DtlsOutput::Packet(packet) => receiver.handle_packet(packet).unwrap(),
+                            DtlsOutput::Connected => {
+                                connected[side] = true;
+                                sender.send_application_data(b"hello").unwrap();
+                            }
+                            DtlsOutput::ApplicationData(data) => {
+                                assert_eq!(data, b"hello");
+                                received[side] = true;
+                            }
+                            DtlsOutput::Timeout(_) => break,
+                            _ => {}
+                        }
+                    }
+                }
+                if received == [true; 2] {
+                    break;
+                }
+            }
+            assert_eq!(connected, [true; 2], "{version:?}");
+            assert_eq!(received, [true; 2], "{version:?}");
+            let expected = match version {
+                DtlsVersion::Dtls12 => ProtocolVersion::DTLS1_2,
+                DtlsVersion::Dtls13 => ProtocolVersion::DTLS1_3,
+                _ => unreachable!(),
+            };
+            assert_eq!(client.protocol_version(), Some(expected));
+            assert_eq!(server.protocol_version(), Some(expected));
+        }
     }
 }
